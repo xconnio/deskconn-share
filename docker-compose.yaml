@@ -1,0 +1,13 @@
+services:
+  deskconn-share:
+    container_name: deskconn-share
+    image: "xconnio/deskconn-share:latest"
+    restart: always
+    env_file:
+      - .env
+
+# The account service's network, with its Postgres and the router.
+networks:
+  default:
+    name: deskconn
+    external: true
