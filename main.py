@@ -1,12 +1,13 @@
 from xconn import App
 from xconn.app import ExecutionMode
 
-from deskconn_share.api import component
+from deskconn_share.api import component, purge_forever
 
 app = App()
 app.set_execution_mode(ExecutionMode.ASYNC)
 app.include_component(component)
 app.set_schema_procedure("com.deskconn.share.schema.get")
+app.add_event_handler("startup", purge_forever)
 
 
 def run():

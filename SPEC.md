@@ -103,6 +103,7 @@ Errors are WAMP errors; `io.xconn.error.*` URIs are in `deskconn_share/uris.py`.
 - Times are ISO 8601 with a timezone. `not_after` defaults to 7 days after `not_before`, or after now.
 - `max_downloads`: omitted means unlimited, except for secrets, where it means 1.
 - Only the machine's owner and admins may share; members get `user_not_authorized`.
+- A user may have at most 1000 shares that are neither expired nor revoked (`share_limit`).
 
 Status (`status` in views; `share.authorize` raises the matching error):
 
@@ -214,5 +215,7 @@ Done on branch `share-recipients`:
 - **Owns the `deskconn.shares` table**: its model and Alembic migration (`add shares`). This
   service has no migrations; `sql/setup.sql` gives its database user read access to the account
   tables it needs and read/write access to `deskconn.shares`.
+- Deleting an account takes its email off every share, and deletes shares that were only for
+  it, so a new account made later with that email can't open them.
 - `cryptosign.verify`, on a machine realm: a verified user without access to the machine who is
   named on a live share on it gets `share:guest`.

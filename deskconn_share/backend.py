@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import delete, exists, or_, select, union
+from sqlalchemy import delete, exists, func, or_, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -68,6 +68,12 @@ async def create_share(db: AsyncSession, share: models.Share) -> models.Share:
     db.add(share)
     await db.commit()
     return await get_share(db, share.id)
+
+
+async def count_active_shares(db: AsyncSession, owner_id: UUID, now: datetime) -> int:
+    share = models.Share
+    stmt = select(func.count()).where(share.owner_id == owner_id, share.revoked_at.is_(None), share.not_after > now)
+    return (await db.execute(stmt)).scalar_one()
 
 
 async def purge_shares(db: AsyncSession, before: datetime) -> None:

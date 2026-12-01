@@ -252,7 +252,7 @@ def creating(monkeypatch, user):
     desktop = SimpleNamespace(id=uuid.uuid4(), authid=MACHINE, name="laptop", realm="realm-1")
     monkeypatch.setattr(api.backend, "get_desktop_by_authid", AsyncMock(return_value=desktop))
     monkeypatch.setattr(api.backend, "share_exists", AsyncMock(return_value=False))
-    monkeypatch.setattr(api.backend, "purge_shares", AsyncMock())
+    monkeypatch.setattr(api.backend, "count_active_shares", AsyncMock(return_value=0))
     created = []
 
     async def create_share(db, share):
@@ -304,6 +304,13 @@ async def test_create(monkeypatch, call, user, creating, can_share):
     # Members can't share the machine's files: only its owner and admins.
     can_share.return_value = False
     await raises(uris.ERROR_NOT_AUTHORIZED, call(create, args, details, ticket))
+
+    can_share.return_value = True
+    # A cap on active shares per user.
+    monkeypatch.setattr(api.backend, "count_active_shares", AsyncMock(return_value=helpers.MAX_ACTIVE_SHARES))
+    count = len(creating.created)
+    await raises(uris.ERROR_SHARE_LIMIT, call(create, args, details, ticket))
+    assert len(creating.created) == count
 
 
 @pytest.mark.asyncio

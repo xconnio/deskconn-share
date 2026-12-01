@@ -41,6 +41,7 @@ router needs the public key.
 | `make lint` | ruff check and format check |
 | `make format` | ruff format |
 | `make test` | pytest |
+| `make e2e` | a real XConn router, the account service and this service, against Postgres in Docker ([tests/e2e/run.py](tests/e2e/run.py)) |
 | `make build-docker` | multi-arch image `xconnio/deskconn-share` |
 | `make run-docker` | run the image on the account service's `deskconn` network |
 

@@ -5,6 +5,7 @@ ERROR_DESKTOP_NOT_FOUND = "io.xconn.error.desktop_not_found"
 ERROR_AUTHENTICATION_FAILED = "wamp.error.authentication_failed"
 ERROR_INVALID_ARGUMENT = "wamp.error.invalid_argument"
 
+ERROR_SHARE_LIMIT = "io.xconn.error.share_limit"
 ERROR_SHARE_EXISTS = "io.xconn.error.share_exists"
 ERROR_SHARE_NOT_FOUND = "io.xconn.error.share_not_found"
 # One per share status other than "available": share.authorize raises it when a download can't start.

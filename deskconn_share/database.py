@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 load_dotenv()
 
-# The account service's database: this service owns the `share` schema in it.
+# The account service's database, which holds deskconn.shares.
 DATABASE_URL = os.getenv("DESKCONN_SHARE_DATABASE_URL") or None
 if DATABASE_URL is None:
     raise ValueError("'DESKCONN_SHARE_DATABASE_URL' missing in environment variables.")

@@ -55,7 +55,9 @@ Either way the router only relays ciphertext it can't read or alter.
   stop working (status `revoked`).
 - Only paths inside the user's home (or configured roots) may be shared, never `~/.ssh`,
   `~/.gnupg` or `~/.deskconn`; symlinks out of a shared folder are skipped.
-- Expired and revoked shares are deleted after 90 days.
+- A user may have at most 1000 active shares.
+- Expired and revoked shares are deleted after 90 days (checked hourly).
+- Deleting an account takes its email off shares, so a new account with that email can't open them.
 
 ## Types of content
 

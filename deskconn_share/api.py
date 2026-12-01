@@ -1,10 +1,12 @@
+import asyncio
+
 from sqlalchemy.ext.asyncio import AsyncSession
 from xconn import Component
 from xconn.exception import ApplicationError
 from xconn.types import CallDetails, Depends, Result
 
 from deskconn_share import backend, helpers, models, schemas, uris
-from deskconn_share.database import get_database
+from deskconn_share.database import AsyncSessionLocal, get_database
 
 component = Component()
 
@@ -69,6 +71,10 @@ async def create(rs: schemas.ShareCreate, details: CallDetails, db: AsyncSession
             uris.ERROR_INVALID_ARGUMENT, "Give auth_token_hash for a public share, or recipients for named users"
         )
 
+    # ponytail: concurrent creates can pass the cap together by a few; a per-user lock if that matters.
+    if await backend.count_active_shares(db, user.id, now) >= helpers.MAX_ACTIVE_SHARES:
+        raise ApplicationError(uris.ERROR_SHARE_LIMIT, f"At most {helpers.MAX_ACTIVE_SHARES} active shares per user")
+
     if await backend.share_exists(db, rs.id):
         raise ApplicationError(uris.ERROR_SHARE_EXISTS, f"Share '{rs.id}' already exists")
 
@@ -76,7 +82,6 @@ async def create(rs: schemas.ShareCreate, details: CallDetails, db: AsyncSession
     if max_downloads is None and rs.kind == models.ShareKind.secret:
         max_downloads = 1
 
-    await backend.purge_shares(db, now - helpers.PURGE_AFTER)
     share = await backend.create_share(
         db,
         models.Share(
@@ -95,6 +100,24 @@ async def create(rs: schemas.ShareCreate, details: CallDetails, db: AsyncSession
     )
 
     return schemas.share_get(share, helpers.share_status(share, now))
+
+
+_purging = False
+
+
+async def purge_forever():
+    """Deletes old expired and revoked shares every PURGE_EVERY. Started once, on the first connect."""
+    global _purging
+    if _purging:  # the startup handler runs again on every reconnect
+        return
+    _purging = True
+    while True:
+        try:
+            async with AsyncSessionLocal() as db:
+                await backend.purge_shares(db, helpers.utcnow() - helpers.PURGE_AFTER)
+        except Exception as e:
+            print(f"share purge failed: {e}")
+        await asyncio.sleep(helpers.PURGE_EVERY.total_seconds())
 
 
 @component.register("com.deskconn.share.list", response_model=schemas.ShareGet, allowed_roles=[helpers.ROLE_USER])

@@ -24,6 +24,9 @@ SHARE_URL = os.getenv("DESKCONN_SHARE_URL", "https://share.deskconn.com").rstrip
 DEFAULT_TTL = timedelta(days=7)
 # Expired and revoked shares are kept this long (owners see them in share.list), then deleted.
 PURGE_AFTER = timedelta(days=90)
+PURGE_EVERY = timedelta(hours=1)
+# Shares a user may have not yet expired or revoked.
+MAX_ACTIVE_SHARES = 1000
 
 # Machine access roles that may share the machine's files.
 SHARING_ROLES = ("owner", "admin")
