@@ -19,6 +19,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from contextlib import contextmanager
 
 from xconn import crypto
 from xconn.async_client import connect
@@ -163,7 +164,7 @@ def seed_sql() -> str:
     desktop, owner, member = "22222222-2222-4222-8222-222222222222", users[0][0], users[1][0]
     sql.append(
         f"INSERT INTO deskconn.desktops (id,authid,name,public_key,realm,user_id) "
-        f"VALUES ('{desktop}','machine-1','laptop','{K['machine']['public']}','realm-1','{owner}');"
+        f"VALUES ('{desktop}','{K['machine']['authid']}','laptop','{K['machine']['public']}','realm-1','{owner}');"
         f"INSERT INTO deskconn.desktop_user_access (id,role,desktop_id,user_id) VALUES "
         f"(gen_random_uuid(),'owner','{desktop}','{owner}'),(gen_random_uuid(),'member','{desktop}','{member}');"
     )
@@ -386,11 +387,15 @@ asyncio.run(main())
 """
 
 
-def main():
+@contextmanager
+def stack(router_config: str, ports=(PORT,)):
+    """Postgres (Docker), the router with router_config and both services, seeded with the users
+    and machine of K. Yields (tmp, start, delete_user): the logs' folder, start(name, args, cwd,
+    env) for more processes, stopped with the rest, and a function deleting an account."""
     for path, what in [(ROUTER, "XCONN_ROUTER"), (os.path.join(ACCOUNT, ".venv"), "ACCOUNT_SERVICE_DIR")]:
         if not os.path.exists(path):
             sys.exit(f"{path} not found: set {what}")
-    for port in (PORT, PG_PORT):
+    for port in (*ports, PG_PORT):
         with socket.socket() as s:
             if s.connect_ex(("127.0.0.1", port)) == 0:
                 sys.exit(f"port {port} is in use")
@@ -400,10 +405,13 @@ def main():
     account_db = f"postgresql+asyncpg://account-service:acc@127.0.0.1:{PG_PORT}/{DB}"
     account_env = {**os.environ, "DESKCONN_DATABASE_URL": account_db, "X_DEBUG": "true"}
 
-    def start(name, args, cwd, env):
+    def start(name, args, cwd, env, stdin=None):
         log = open(os.path.join(tmp, f"{name}.log"), "w")
-        procs.append((name, subprocess.Popen(args, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)))
+        proc = subprocess.Popen(args, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=stdin)
+        procs.append((name, proc))
+        return proc
 
+    ok = False
     try:
         subprocess.run(
             ["docker", "run", "-d", "--rm", "--name", PG, "-p", f"127.0.0.1:{PG_PORT}:5432"]
@@ -422,7 +430,7 @@ def main():
 
         router_yaml = os.path.join(tmp, "router.yaml")
         with open(router_yaml, "w") as f:
-            f.write(ROUTER_YAML % {"port": PORT, "account": K["account"]["public"], "share": K["share"]["public"]})
+            f.write(router_config)
         start("router", [ROUTER, "router", "start", "--config", router_yaml], tmp, os.environ)
         wait_for("router", lambda: socket.create_connection(("127.0.0.1", PORT), 1).close() is None)
 
@@ -453,15 +461,9 @@ def main():
         # Machine roles exist once the router has the realm list from the account service.
         router_log = os.path.join(tmp, "router.log")
         wait_for("router ready", lambda: "Router ready" in open(router_log).read())
-
-        async def run():
-            await wait_for_services()
-            await scenario(delete_user)
-
-        asyncio.run(run())
-    except Exception:
-        print(f"logs: {tmp}")
-        raise
+        asyncio.run(wait_for_services())
+        yield tmp, start, delete_user
+        ok = True
     finally:
         for _, p in reversed(procs):
             p.terminate()
@@ -471,13 +473,22 @@ def main():
             except subprocess.TimeoutExpired:
                 p.kill()  # xconn services reconnect after SIGTERM before exiting
         subprocess.run(["docker", "rm", "-f", PG], capture_output=True)
+        if ok and not failures:
+            shutil.rmtree(tmp)
+        else:
+            print(f"logs: {tmp}")
 
-    if failures:
-        print(f"\n{len(failures)} failed, logs: {tmp}")
-    else:
-        shutil.rmtree(tmp)
-        print("\nall passed")
+
+def finish():
+    print(f"\n{len(failures)} failed" if failures else "\nall passed")
     sys.exit(1 if failures else 0)
+
+
+def main():
+    config = ROUTER_YAML % {"port": PORT, "account": K["account"]["public"], "share": K["share"]["public"]}
+    with stack(config) as (_, _, delete_user):
+        asyncio.run(scenario(delete_user))
+    finish()
 
 
 if __name__ == "__main__":

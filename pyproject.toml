@@ -17,6 +17,7 @@ test = [
   "ruff",
   "pytest",
   "pytest-asyncio",
+  "pyyaml",
 ]
 
 [tool.setuptools.packages.find]

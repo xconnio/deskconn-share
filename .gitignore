@@ -7,3 +7,4 @@ build/
 .ruff_cache/
 # Local Claude Code skills and settings (frontend skills, meant for deskconn-share-web)
 .claude/
+.e2e-build/

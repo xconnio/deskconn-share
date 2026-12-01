@@ -1,4 +1,4 @@
-.PHONY: install_uv setup format lint test e2e clean run db-setup build-docker run-docker
+.PHONY: install_uv setup format lint test e2e e2e-stack clean run db-setup build-docker run-docker
 
 IMAGE := xconnio/deskconn-share
 VERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
@@ -31,6 +31,10 @@ test:
 # Real router + account service + this service, against Postgres in Docker. See tests/e2e/run.py.
 e2e:
 	./.venv/bin/python tests/e2e/run.py
+
+# The real daemon, desk share and the share site in Chrome too (see tests/e2e/stack.py).
+e2e-stack:
+	./.venv/bin/python tests/e2e/stack.py
 
 clean:
 	rm -rf *.egg-info build .venv
