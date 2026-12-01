@@ -66,7 +66,7 @@ async def create(rs: schemas.ShareCreate, details: CallDetails, db: AsyncSession
     recipients = sorted({str(email).lower() for email in rs.recipients})
     if bool(recipients) == (rs.auth_token_hash is not None):
         raise ApplicationError(
-            uris.ERROR_INVALID_ARGUMENT, "Give auth_token_hash for a share to anyone with the link, or recipients"
+            uris.ERROR_INVALID_ARGUMENT, "Give auth_token_hash for a public share, or recipients for named users"
         )
 
     if await backend.share_exists(db, rs.id):
@@ -167,9 +167,9 @@ async def info(share_id: str, details: CallDetails, db: AsyncSession = Depends(g
 
 @component.register("com.deskconn.share.verify", allowed_roles=[helpers.ROLE_ROUTER])
 async def verify(authid: str, ticket: str, realm: str, db: AsyncSession = Depends(get_database)):
-    """Ticket login for link holders: authid is the share id, the ticket comes from the link.
+    """Ticket login for public link holders: authid is the share id, the ticket comes from the link.
 
-    Only shares to anyone with the link have a ticket: named recipients log in as themselves.
+    Only public shares have a ticket: named users log in as themselves.
     """
     # ponytail: one primary-key lookup per attempt, unthrottled here. Tickets can't be guessed;
     # flooding is for the router's edge to limit, per client address.

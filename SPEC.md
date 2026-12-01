@@ -126,9 +126,9 @@ Expired and revoked shares are deleted 90 days later.
 ## Daemon
 
 **Shares survive restarts.** The daemon keeps its shares in `~/.deskconn/shares.json`
-(mode 0600, written atomically): `share_id`, kind, path, and for link shares `auth_token_hash`
+(mode 0600, written atomically): `share_id`, kind, path, and for public shares `auth_token_hash`
 and `content_key`. Secret shares keep the secret there too, encrypted with xconn-crypto's
-`encrypt` under `content_key` for link shares. On connecting it calls `share.sync` and drops
+`encrypt` under `content_key` for public shares. On connecting it calls `share.sync` and drops
 shares not in the answer: revoked or expired while it was away. It drops a share at once when
 its revoke event arrives.
 
@@ -141,9 +141,9 @@ unless it is inside a shareable root and outside the denied paths:
   shares skip entries that resolve outside the shared folder (symlinks) or into a denied path.
 
 **`com.deskconn.share.open`** (machine realm, callable by `share:guest`). Arguments: `share_id`,
-then for link shares `ticket`, for named recipients `client_public, client_key, client_signature`.
+then for public shares `ticket`, for named users `client_public, client_key, client_signature`.
 
-1. Find the share. Link shares: check `sha256(ticket)` against its `auth_token_hash`.
+1. Find the share. Public shares: check `sha256(ticket)` against its `auth_token_hash`.
 2. Call `share.authorize(share_id, <caller authid>)`. Named recipients: check the signature
    against `recipient_keys`.
 3. File or folder: complete the key exchange and stream the content; folders zipped as they stream.
