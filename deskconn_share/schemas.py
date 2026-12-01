@@ -18,8 +18,8 @@ class ShareCreate(BaseModel):
     kind: models.ShareKind
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
     size: int | None = Field(None, ge=0)
-    # Named recipients log in to download, and are emailed the link. Without any, the share is
-    # for anyone with the link, which carries a secret: auth_token_hash is required then.
+    # Users the share is for: the link works only for them, once logged in. Without any, the
+    # share is public and its link carries a token: auth_token_hash is required then.
     recipients: list[EmailStr] = Field(default_factory=list, max_length=50)
     auth_token_hash: Sha256Hex | None = None
     not_before: AwareDatetime | None = None
@@ -40,7 +40,7 @@ class ShareGet(BaseModel):
     size: int | None
     desktop_name: str
     recipients: list[str]
-    # Only for named recipients: links to anyone-with-link shares carry a secret we never had.
+    # Only for shares to named users: a public link carries a token we never had.
     link: str | None
     not_before: DateTimeStr | None
     not_after: DateTimeStr

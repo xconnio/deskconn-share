@@ -69,13 +69,6 @@ async def create(rs: schemas.ShareCreate, details: CallDetails, db: AsyncSession
             uris.ERROR_INVALID_ARGUMENT, "Give auth_token_hash for a share to anyone with the link, or recipients"
         )
 
-    if recipients:
-        # Held until create_share commits, so concurrent creates can't both pass the limits.
-        await backend.lock_user(db, user.id)
-    for window, limit in helpers.EMAIL_LIMITS:
-        if recipients and await backend.emails_sent_since(db, user.id, now - window) + len(recipients) > limit:
-            raise ApplicationError(uris.ERROR_EMAIL_LIMIT, f"At most {limit} share emails per {window}")
-
     if await backend.share_exists(db, rs.id):
         raise ApplicationError(uris.ERROR_SHARE_EXISTS, f"Share '{rs.id}' already exists")
 
@@ -100,9 +93,6 @@ async def create(rs: schemas.ShareCreate, details: CallDetails, db: AsyncSession
             desktop_id=desktop.id,
         ),
     )
-
-    for email in recipients:
-        helpers.send_share_email(email, user.name or user.email, share.name, helpers.share_link(share.id))
 
     return schemas.share_get(share, helpers.share_status(share, now))
 

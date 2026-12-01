@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import delete, exists, func, or_, select, text, union
+from sqlalchemy import delete, exists, or_, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -68,19 +68,6 @@ async def create_share(db: AsyncSession, share: models.Share) -> models.Share:
     db.add(share)
     await db.commit()
     return await get_share(db, share.id)
-
-
-async def lock_user(db: AsyncSession, user_id: UUID) -> None:
-    """Serializes a user's share creations until the transaction ends. An advisory lock: we may
-    only read the account service's users table."""
-    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"share:{user_id}"})
-
-
-async def emails_sent_since(db: AsyncSession, user_id: UUID, since: datetime) -> int:
-    stmt = select(func.coalesce(func.sum(func.cardinality(models.Share.recipients)), 0)).where(
-        models.Share.owner_id == user_id, models.Share.created_at >= since
-    )
-    return int((await db.execute(stmt)).scalar())
 
 
 async def purge_shares(db: AsyncSession, before: datetime) -> None:

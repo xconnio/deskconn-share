@@ -6,10 +6,8 @@ requires-python = ">=3.12"
 dependencies = [
     "sqlalchemy[asyncio]",
     "asyncpg",
-    "alembic",
     "python-dotenv",
     "pydantic[email]",
-    "resend",
     "xconn[framework]==0.6.0",
 ]
 readme = "README.md"

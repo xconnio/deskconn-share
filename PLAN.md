@@ -1,8 +1,9 @@
 # Deskconn Share: Plan
 
-Share files, folders, zips, video, audio and secrets as a link to `share.deskconn.com`: to
-anyone who has the link, or to named people by email. Download rules in any combination: a time
-window, an expiry, a download count.
+Share files, folders, zips, video, audio and secrets as a link to `share.deskconn.com`: public
+(anyone who has the link) or for named users (only they can open it, logged in). Nobody is
+emailed: the sharer passes the link on. Download rules in any combination: a time window, an
+expiry, a download count.
 
 **Nothing is stored on a server.** Content is sent live from the sender's machine (its desk
 daemon), so that machine must be online for a download to work. The share service stores
@@ -12,9 +13,9 @@ metadata only: who, what, when, how many, revoked. The exact contract is [SPEC.m
 
 | Repo | What | Status |
 |---|---|---|
-| `deskconn-share` (this repo) | Share service: records, rules, emails, RPCs | done |
+| `deskconn-share` (this repo) | Share service: rules and RPCs over the shares table | done |
 | `xconn` | Router: ticket logins checked by an RPC | done on branch `router-ticket-auth`, not merged or released |
-| `deskconn-account-service` | `cryptosign.verify` gives named recipients `share:guest` | done on branch `share-recipients`, not merged |
+| `deskconn-account-service` | Owns `deskconn.shares` and its migration; `cryptosign.verify` gives named users `share:guest` | done on branch `share-recipients`, not merged |
 | `deskconn/deploy/cloud-router/router.yaml` | Roles and logins for shares (snippet in SPEC.md) | waits for the XConn release |
 | `deskconn` | Daemon serves shares; `desk share` creates and manages them | to do |
 | `deskconn-share-web` | `share.deskconn.com`, desktop and mobile | to do |
@@ -29,12 +30,12 @@ recipient (share.deskconn.com) ──XConn router (relay only)──► sender's
 
 ## Two kinds of share
 
-- **Anyone with the link:** `…/s/<id>#<secret>`. No account needed. The secret is in the
-  fragment, which browsers never send to a server; the ticket login and the content key derive
-  from it. The sharer passes the link on themselves: it never reaches a server.
-- **Named recipients:** `…/s/<id>`, emailed by the service. No secret: the recipient logs in, and
-  both ends sign the key exchange with their Deskconn login keys (the recipient's and the
-  machine's). Reading the email gives nothing without the recipient's login.
+- **Public:** `https://share.deskconn.com/#<token>`. Token authentication, no account needed. The
+  token packs the share id and a secret into one opaque string, in the fragment, which browsers
+  never send to a server; the ticket login and the content key derive from it.
+- **Named users:** `https://share.deskconn.com/s/<id>`. Valid only for those users: they log in,
+  and both ends sign the key exchange with their Deskconn login keys (the user's and the
+  machine's). Anyone else with the link gets nothing.
 
 Either way the router only relays ciphertext it can't read or alter.
 
@@ -44,7 +45,7 @@ Either way the router only relays ciphertext it can't read or alter.
 |---|---|
 | `not_before` / `not_after` | The time window when downloads may start; `not_after` defaults to 7 days |
 | `max_downloads` | 1, N, or unlimited; secrets default to 1 |
-| `recipients` | Empty: anyone with the link. Emails: login required, email must be listed |
+| `recipients` | Empty: public. User emails: only those users, logged in |
 
 - Rules are checked when a download starts; a started download may finish after the window.
 - One download is one `share.open` session, seeks in a video included. It is counted at the
@@ -54,7 +55,6 @@ Either way the router only relays ciphertext it can't read or alter.
   stop working (status `revoked`).
 - Only paths inside the user's home (or configured roots) may be shared, never `~/.ssh`,
   `~/.gnupg` or `~/.deskconn`; symlinks out of a shared folder are skipped.
-- A user may cause at most 100 share emails an hour and 500 a day.
 - Expired and revoked shares are deleted after 90 days.
 
 ## Types of content
@@ -68,10 +68,10 @@ Either way the router only relays ciphertext it can't read or alter.
 ## Share service (`deskconn-share`)
 
 - Python + xconn, set up like `deskconn-account-service`. Own process, WAMP authid and role.
-- Uses the account service's Postgres database, in its own schema `share` with its own Alembic
-  history. Reads `deskconn.users`, `desktops`, `desktop_user_access`, `principals` and
-  `devices`; never writes them. `sql/setup.sql` (`make db-setup`) creates its database user and
-  schema, and lets the account service read `share.shares`.
+- Uses the account service's Postgres database. The account service owns `deskconn.shares` and
+  its migrations; this service has none. It reads `users`, `desktops`, `desktop_user_access`,
+  `principals` and `devices`, and writes only `shares`. `sql/setup.sql` (`make db-setup`) creates
+  its database user with exactly that access.
 - Tells recipients whether the sender's machine is online (`wamp.session.count` on the machine's role).
 
 ## Daemon and CLI (`deskconn`)
@@ -84,14 +84,15 @@ Either way the router only relays ciphertext it can't read or alter.
 - Must reproduce the key vectors in SPEC.md (Go).
 
 ```sh
-desk share <path> [--to a@x.com,b@y.com] [--downloads N] \
+desk share <path> [--for a@x.com,b@y.com] [--downloads N] \
                   [--not-before T] [--not-after T | --expires 7d] [--zip]
-echo "db-pass" | desk share secret [--to ...] [--downloads N]
+echo "db-pass" | desk share secret [--for ...] [--downloads N]
 desk share ls
 desk share revoke <id>
 ```
 
-Recipients always download through `share.deskconn.com`; there is no CLI download.
+`desk share` prints the link to pass on. Recipients always download through
+`share.deskconn.com`; there is no CLI download.
 
 ## Website (`deskconn-share-web`): desktop and mobile
 
@@ -100,7 +101,7 @@ Recipients always download through `share.deskconn.com`; there is no CLI downloa
   the site works on phones.
 - Target **mobile browsers as well as desktop**: iOS Safari and Android Chrome are first-class.
   Responsive layout, touch-sized controls, no hover-only actions.
-- Pages: open link → log in if there's no `#secret` → details (name, size, sender, online) →
+- Pages: open link → log in for a `/s/<id>` link → details (name, size, sender, online) →
   download, preview, or reveal a secret. "Shared with me" from `share.received`.
 - Clear messages for: sender offline, available from …, expired, download limit reached,
   revoked, not on the recipient list.

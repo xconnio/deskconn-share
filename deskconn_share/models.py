@@ -1,14 +1,13 @@
 import enum
 
-from sqlalchemy import UUID, BigInteger, Boolean, CheckConstraint, DateTime, Enum, ForeignKey, Index, Integer, Text
+from sqlalchemy import UUID, BigInteger, Boolean, DateTime, Enum, ForeignKey, Integer, Text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import declarative_base, mapped_column, relationship
 
 from deskconn_share import helpers
 
-SHARE_SCHEMA = "share"
-# Owned by deskconn-account-service. Mapped here read-only, with only the columns this service
-# uses; its migrations never touch this schema.
+# All tables belong to deskconn-account-service, which migrates them. Mapped here with only the
+# columns this service uses; it only writes shares.
 ACCOUNT_SCHEMA = "deskconn"
 
 Base = declarative_base()
@@ -76,26 +75,18 @@ class ShareKind(str, enum.Enum):
 
 
 class Share(Base):
-    __tablename__ = "shares"
-    __table_args__ = (
-        # share.received looks shares up by recipient email.
-        Index("ix_share_shares_recipients", "recipients", postgresql_using="gin"),
-        # A link secret (ticket) for shares to anyone with the link; none for named recipients.
-        CheckConstraint(
-            "(cardinality(recipients) = 0) = (auth_token_hash IS NOT NULL)", name="ck_shares_ticket_xor_recipients"
-        ),
-        {"schema": SHARE_SCHEMA},
-    )
+    """deskconn.shares. Created and migrated by deskconn-account-service; we read and write rows."""
 
-    # Random, chosen by the sharing client so it can build the link before calling share.create.
+    __tablename__ = "shares"
+    __table_args__ = {"schema": ACCOUNT_SCHEMA}
+
     id = mapped_column(Text, primary_key=True)
-    kind = mapped_column(Enum(ShareKind, name="share_kind", schema=SHARE_SCHEMA), nullable=False)
+    kind = mapped_column(Enum(ShareKind, name="share_kind", schema=ACCOUNT_SCHEMA, create_type=False), nullable=False)
     name = mapped_column(Text, nullable=False)
     size = mapped_column(BigInteger)
-    # sha256 of the ticket derived from the link's secret, for shares to anyone with the link.
-    # The secret itself never reaches us.
+    # sha256 of the token in a public share's link. The link itself never reaches us.
     auth_token_hash = mapped_column(Text)
-    # Lowercased emails. Empty: anyone with the link.
+    # Lowercased emails of the users the share is for. Empty: a public share.
     recipients = mapped_column(ARRAY(Text), nullable=False, server_default="{}")
     not_before = mapped_column(DateTime(timezone=True))
     not_after = mapped_column(DateTime(timezone=True), nullable=False)
@@ -105,12 +96,8 @@ class Share(Base):
     revoked_at = mapped_column(DateTime(timezone=True))
     created_at = mapped_column(DateTime(timezone=True), nullable=False, default=helpers.utcnow)
 
-    owner_id = mapped_column(
-        UUID(as_uuid=True), ForeignKey(f"{ACCOUNT_SCHEMA}.users.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    desktop_id = mapped_column(
-        UUID(as_uuid=True), ForeignKey(f"{ACCOUNT_SCHEMA}.desktops.id", ondelete="CASCADE"), nullable=False, index=True
-    )
+    owner_id = mapped_column(UUID(as_uuid=True), ForeignKey(f"{ACCOUNT_SCHEMA}.users.id"), nullable=False)
+    desktop_id = mapped_column(UUID(as_uuid=True), ForeignKey(f"{ACCOUNT_SCHEMA}.desktops.id"), nullable=False)
 
     owner = relationship(User)
     desktop = relationship(Desktop)

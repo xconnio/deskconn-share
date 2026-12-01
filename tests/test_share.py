@@ -252,9 +252,7 @@ def creating(monkeypatch, user):
     desktop = SimpleNamespace(id=uuid.uuid4(), authid=MACHINE, name="laptop", realm="realm-1")
     monkeypatch.setattr(api.backend, "get_desktop_by_authid", AsyncMock(return_value=desktop))
     monkeypatch.setattr(api.backend, "share_exists", AsyncMock(return_value=False))
-    monkeypatch.setattr(api.backend, "emails_sent_since", AsyncMock(return_value=0))
     monkeypatch.setattr(api.backend, "purge_shares", AsyncMock())
-    monkeypatch.setattr(api.backend, "lock_user", AsyncMock())
     created = []
 
     async def create_share(db, share):
@@ -264,9 +262,7 @@ def creating(monkeypatch, user):
         )
 
     monkeypatch.setattr(api.backend, "create_share", create_share)
-    emails = MagicMock()
-    monkeypatch.setattr(api.helpers, "send_share_email", emails)
-    return SimpleNamespace(created=created, emails=emails)
+    return SimpleNamespace(created=created)
 
 
 @pytest.mark.asyncio
@@ -276,7 +272,7 @@ async def test_create(monkeypatch, call, user, creating, can_share):
     args = [SHARE_ID, MACHINE, "file", "report.pdf"]
     ticket = {"auth_token_hash": "a" * 64}
 
-    # Either a link secret (anyone with the link) or named recipients, not both and not neither.
+    # Either a link token (public) or named users, not both and not neither.
     for kwargs in ({}, {**ticket, "recipients": ["a@example.com"]}):
         await raises(uris.ERROR_INVALID_ARGUMENT, call(create, args, details, kwargs))
 
@@ -290,28 +286,20 @@ async def test_create(monkeypatch, call, user, creating, can_share):
     assert share.auth_token_hash is None
     assert share.not_after > NOW + timedelta(days=6)
     assert share.max_downloads is None
-    # The emailed link has no secret: only the recipients can open it, after logging in.
-    link = helpers.share_link(SHARE_ID)
-    assert [c.args[0] for c in creating.emails.call_args_list] == ["a@example.com", "b@example.com"]
-    assert {c.args[3] for c in creating.emails.call_args_list} == {link}
+    # The link has no token: it works only for those users, once logged in.
     assert result.args[0]["status"] == "available"
-    assert result.args[0]["link"] == link
+    assert result.args[0]["link"] == helpers.share_link(SHARE_ID)
 
-    # Anyone with the link: nothing is emailed, and the service has no link to give back.
-    creating.emails.reset_mock()
+    # Public: the link carries a token only the sharer has, so there's no link to give back.
     result = await call(create, args, details, ticket)
     assert creating.created[-1].auth_token_hash == "a" * 64
     assert result.args[0]["link"] is None
-    creating.emails.assert_not_called()
 
     # Secrets are one-time unless asked otherwise.
     await call(create, [SHARE_ID, MACHINE, "secret", "db password"], details, ticket)
     assert creating.created[-1].max_downloads == 1
     await call(create, [SHARE_ID, MACHINE, "secret", "db password"], details, {**ticket, "max_downloads": 3})
     assert creating.created[-1].max_downloads == 3
-
-    monkeypatch.setattr(api.backend, "emails_sent_since", AsyncMock(return_value=99))
-    await raises(uris.ERROR_EMAIL_LIMIT, call(create, args, details, {"recipients": ["a@x.com", "b@x.com"]}))
 
     # Members can't share the machine's files: only its owner and admins.
     can_share.return_value = False

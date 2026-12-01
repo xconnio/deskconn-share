@@ -15,8 +15,19 @@ def b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+SHARE_ID = bytes(range(0xA0, 0xB0))
+
+
+def test_public_link_token():
+    # https://share.deskconn.com/#<token>: the share id and the secret, as one opaque token.
+    token = b64url(SHARE_ID + SECRET)
+    assert token == "oKGio6SlpqeoqaqrrK2urwABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+    raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    assert b64url(raw[:16]) == "oKGio6SlpqeoqaqrrK2urw"  # the share id, as the service knows it
+    assert raw[16:] == SECRET
+
+
 def test_link_key_vectors():
-    assert b64url(SECRET) == "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 
     ticket = b64url(bytes(crypto.derive_key(SECRET, b"deskconn-share-auth")))
     assert ticket == "cpgYcwIQ-_HowGvRJhaOkuWyG8YL1JL07WCGAdYgqC0"

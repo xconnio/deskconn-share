@@ -1,4 +1,4 @@
-.PHONY: install_uv setup format lint test clean run migration migrate db-setup build-docker run-docker
+.PHONY: install_uv setup format lint test clean run db-setup build-docker run-docker
 
 IMAGE := xconnio/deskconn-share
 VERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
@@ -35,17 +35,11 @@ run:
 	@test -n "$(DESKCONN_SHARE_PRIVATE_KEY)" || { echo "DESKCONN_SHARE_PRIVATE_KEY is empty"; exit 1; }
 	./.venv/bin/python main.py
 
-migration:
-	./.venv/bin/alembic revision --autogenerate -m "$(name)"
-
-migrate:
-	./.venv/bin/alembic upgrade head
-
-# Creates this service's database user and share schema in the account service's database.
+# Creates this service's database user in the account service's database, after the account
+# service's migrations (which create deskconn.shares).
 db-setup:
 	docker exec -i $(POSTGRES_CONTAINER) psql -v ON_ERROR_STOP=1 -U postgres -d deskconn_account_service \
-		-v share_db_user="$(SHARE_DB_USER)" -v share_db_password="$(SHARE_DB_PASSWORD)" \
-		-v account_service_db_user="$(ACCOUNT_SERVICE_DB_USER)" < sql/setup.sql
+		-v share_db_user="$(SHARE_DB_USER)" -v share_db_password="$(SHARE_DB_PASSWORD)" < sql/setup.sql
 
 build-docker:
 	docker buildx build -t $(IMAGE):$(VERSION) -t $(IMAGE):latest --platform linux/amd64,linux/arm64 .
