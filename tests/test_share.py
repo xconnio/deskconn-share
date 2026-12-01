@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import uuid
 from contextlib import asynccontextmanager
@@ -340,3 +341,100 @@ async def test_info_visibility(monkeypatch, call, user, router_session):
     result = await call(info, [SHARE_ID], stranger)
     assert result.args[0]["link"] == helpers.share_link(SHARE_ID)
     assert result.args[0]["online"] is None
+
+
+@pytest.mark.asyncio
+async def test_list_shows_status_and_named_links(monkeypatch, call, user):
+    details = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_USER}
+    public = make_share(id="public")
+    named = make_share(id="named", recipients=["a@example.com"])
+    lost = make_share(id="lost")  # on a machine the user may no longer share
+    monkeypatch.setattr(api.backend, "list_owned_shares", AsyncMock(return_value=[public, named, lost]))
+    monkeypatch.setattr(
+        api.backend, "sharing_desktop_ids", AsyncMock(return_value={public.desktop_id, named.desktop_id})
+    )
+
+    result = await call("com.deskconn.share.list", [], details)
+    got = {s["id"]: s for s in result.args}
+    assert list(got) == ["public", "named", "lost"]
+    assert got["public"]["status"] == "available" and got["public"]["link"] is None
+    assert got["named"]["link"] == helpers.share_link("named")
+    assert got["lost"]["status"] == "revoked"
+
+
+@pytest.mark.asyncio
+async def test_received_looks_up_the_callers_email(monkeypatch, call, user):
+    user.email = "A@Example.com"
+    rows = [(make_share(id="mine", recipients=["a@example.com"]), True), (make_share(id="gone"), False)]
+    received = AsyncMock(return_value=rows)
+    monkeypatch.setattr(api.backend, "list_received_shares", received)
+
+    result = await call(
+        "com.deskconn.share.received", [], {"caller_authid": user.email, "caller_authrole": helpers.ROLE_USER}
+    )
+    assert received.call_args.args[1] == "a@example.com"
+    assert [(s["id"], s["status"], s["online"]) for s in result.args] == [
+        ("mine", "available", None),
+        ("gone", "revoked", None),
+    ]
+    assert result.args[0]["sender_email"] == "owner@example.com"
+
+
+@pytest.mark.asyncio
+async def test_revoke(monkeypatch, call, db, user, router_session):
+    details = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_USER}
+    publish = router_session.publish.return_value.args.return_value.options.return_value
+    publish.execute = AsyncMock()
+
+    # Someone else's share, or none: not found, and nothing published.
+    use_share(monkeypatch, make_share())
+    await raises(uris.ERROR_SHARE_NOT_FOUND, call("com.deskconn.share.revoke", [SHARE_ID], details))
+    use_share(monkeypatch, None)
+    await raises(uris.ERROR_SHARE_NOT_FOUND, call("com.deskconn.share.revoke", [SHARE_ID], details))
+    publish.execute.assert_not_awaited()
+
+    share = make_share(owner_id=user.id)
+    get_share = use_share(monkeypatch, share)
+    await call("com.deskconn.share.revoke", [SHARE_ID], details)
+    get_share.assert_awaited_with(db, SHARE_ID, for_update=True)
+    revoked_at = share.revoked_at
+    assert revoked_at is not None
+    assert router_session.publish.call_args.args == (f"com.deskconn.desktop.{MACHINE}.share.revoke",)
+    assert router_session.publish.return_value.args.call_args.args == (SHARE_ID,)
+
+    # Again: the time stays, and the machine is told again in case it missed it.
+    await call("com.deskconn.share.revoke", [SHARE_ID], details)
+    assert share.revoked_at == revoked_at
+    assert publish.execute.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_purge_runs_once_and_survives_failures(monkeypatch):
+    @asynccontextmanager
+    async def session():
+        yield "db"
+
+    purge = AsyncMock(side_effect=[RuntimeError("database down"), None])
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(api, "AsyncSessionLocal", session)
+    monkeypatch.setattr(api.backend, "purge_shares", purge)
+    monkeypatch.setattr(api.asyncio, "sleep", sleep)
+    monkeypatch.setattr(api, "_purging", False)
+
+    with pytest.raises(asyncio.CancelledError):
+        await api.purge_forever()
+    # It kept going after the failure, deleting what expired or was revoked over 90 days ago.
+    assert purge.await_count == 2
+    assert sleeps == [helpers.PURGE_EVERY.total_seconds()] * 2
+    before = purge.call_args.args[1]
+    assert abs((helpers.utcnow() - helpers.PURGE_AFTER) - before) < timedelta(seconds=5)
+
+    # The startup handler runs again on reconnects: no second loop.
+    await api.purge_forever()
+    assert purge.await_count == 2
