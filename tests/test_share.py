@@ -154,8 +154,10 @@ async def test_verify_ticket(monkeypatch, call):
     use_share(monkeypatch, make_share(recipients=["a@example.com"]))
     await raises(uris.ERROR_AUTHENTICATION_FAILED, call(verify, [SHARE_ID, TICKET, "com.deskconn"], AS_ROUTER))
 
+    # A revoked share still logs in on com.deskconn, so share.info can say so; never on the machine.
     use_share(monkeypatch, make_share(revoked_at=NOW))
-    await raises(uris.ERROR_AUTHENTICATION_FAILED, call(verify, [SHARE_ID, TICKET, "com.deskconn"], AS_ROUTER))
+    await call(verify, [SHARE_ID, TICKET, "com.deskconn"], AS_ROUTER)
+    await raises(uris.ERROR_AUTHENTICATION_FAILED, call(verify, [SHARE_ID, TICKET, "realm-1"], AS_ROUTER))
 
     use_share(monkeypatch, None)
     await raises(uris.ERROR_AUTHENTICATION_FAILED, call(verify, [SHARE_ID, TICKET, "com.deskconn"], AS_ROUTER))
@@ -252,6 +254,7 @@ def creating(monkeypatch, user):
     monkeypatch.setattr(api.backend, "share_exists", AsyncMock(return_value=False))
     monkeypatch.setattr(api.backend, "emails_sent_since", AsyncMock(return_value=0))
     monkeypatch.setattr(api.backend, "purge_shares", AsyncMock())
+    monkeypatch.setattr(api.backend, "lock_user", AsyncMock())
     created = []
 
     async def create_share(db, share):

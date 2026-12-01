@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import delete, exists, func, or_, select, union
+from sqlalchemy import delete, exists, func, or_, select, text, union
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -70,6 +70,12 @@ async def create_share(db: AsyncSession, share: models.Share) -> models.Share:
     return await get_share(db, share.id)
 
 
+async def lock_user(db: AsyncSession, user_id: UUID) -> None:
+    """Serializes a user's share creations until the transaction ends. An advisory lock: we may
+    only read the account service's users table."""
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"share:{user_id}"})
+
+
 async def emails_sent_since(db: AsyncSession, user_id: UUID, since: datetime) -> int:
     stmt = select(func.coalesce(func.sum(func.cardinality(models.Share.recipients)), 0)).where(
         models.Share.owner_id == user_id, models.Share.created_at >= since
@@ -88,13 +94,15 @@ async def list_owned_shares(db: AsyncSession, user_id: UUID) -> Sequence[models.
     return (await db.execute(stmt)).scalars().all()
 
 
-async def list_received_shares(db: AsyncSession, email: str) -> Sequence[models.Share]:
+async def list_received_shares(db: AsyncSession, email: str) -> Sequence[tuple[models.Share, bool]]:
+    """Shares naming this email, not revoked, newest first, with whether their owner may still share."""
     stmt = (
         _shares()
+        .add_columns(_can_share(models.Share.desktop_id, models.Share.owner_id))
         .where(models.Share.recipients.contains([email]), models.Share.revoked_at.is_(None))
         .order_by(models.Share.created_at.desc())
     )
-    return (await db.execute(stmt)).scalars().all()
+    return (await db.execute(stmt)).all()
 
 
 async def list_machine_shares(db: AsyncSession, desktop_id: UUID, now: datetime) -> Sequence[models.Share]:

@@ -69,6 +69,9 @@ async def create(rs: schemas.ShareCreate, details: CallDetails, db: AsyncSession
             uris.ERROR_INVALID_ARGUMENT, "Give auth_token_hash for a share to anyone with the link, or recipients"
         )
 
+    if recipients:
+        # Held until create_share commits, so concurrent creates can't both pass the limits.
+        await backend.lock_user(db, user.id)
     for window, limit in helpers.EMAIL_LIMITS:
         if recipients and await backend.emails_sent_since(db, user.id, now - window) + len(recipients) > limit:
             raise ApplicationError(uris.ERROR_EMAIL_LIMIT, f"At most {limit} share emails per {window}")
@@ -119,12 +122,11 @@ async def list_shares(details: CallDetails, db: AsyncSession = Depends(get_datab
 async def received(details: CallDetails, db: AsyncSession = Depends(get_database)):
     user = await verified_user(db, details.authid)
     now = helpers.utcnow()
-    result = []
-    for share in await backend.list_received_shares(db, user.email.lower()):
-        owner_can_share = await backend.can_share(db, share.desktop_id, share.owner_id)
-        # Online isn't checked here: a list would ask the router once per share.
-        result.append(schemas.share_info(share, helpers.share_status(share, now, owner_can_share), None))
-    return result
+    # Online isn't checked here: a list would ask the router once per share.
+    return [
+        schemas.share_info(share, helpers.share_status(share, now, owner_can_share), None)
+        for share, owner_can_share in await backend.list_received_shares(db, user.email.lower())
+    ]
 
 
 @component.register("com.deskconn.share.revoke", allowed_roles=[helpers.ROLE_USER])
@@ -184,10 +186,10 @@ async def verify(authid: str, ticket: str, realm: str, db: AsyncSession = Depend
     share = await backend.get_share(db, authid)
     if (
         share is None
-        or share.revoked_at is not None
         or share.auth_token_hash is None
         or not helpers.ticket_matches(ticket, share.auth_token_hash)
-        or realm not in (helpers.CLOUD_REALM, share.desktop.realm)
+        # On com.deskconn a revoked share still logs in, so share.info can say it was revoked.
+        or (realm != helpers.CLOUD_REALM and (realm != share.desktop.realm or share.revoked_at is not None))
     ):
         raise ApplicationError(uris.ERROR_AUTHENTICATION_FAILED, "Invalid share ticket")
 

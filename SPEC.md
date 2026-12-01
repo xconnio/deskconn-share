@@ -68,7 +68,7 @@ Pinned in `tests/test_keys.py`; the Go daemon and the WASM engine must match the
 
 | Who | `com.deskconn` | The machine's realm | Daemon's `recipient` |
 |---|---|---|---|
-| Link holder | ticket: `authid = share_id` → `share:guest`, may call `share.info` only | ticket → `share:guest` | `share_id` |
+| Link holder | ticket: `authid = share_id` → `share:guest`, may call `share.info` only; works for a revoked share, so the page can say so | ticket → `share:guest`, not for a revoked share | `share_id` |
 | Named recipient | their login → `user:cryptosign` | their login → `share:guest` (account service) | their email |
 
 `share:guest` on a machine realm may only call `share.open`.
@@ -149,6 +149,9 @@ the byte-range reads a video or audio player makes while seeking. The session en
 recipient closes it or after 4 hours.
 
 ## Router (`deskconn/deploy/cloud-router/router.yaml`)
+
+The snippet below was run end to end (router from `router-ticket-auth`, account service from
+`share-recipients`, this service): logins, roles, limits, revoke events, sync and online status.
 
 Needs XConn with ticket RPC authentication (branch `router-ticket-auth`), released. Until then,
 the `ticket:` line below makes the router refuse its config.
