@@ -179,7 +179,8 @@ The snippet below was run end to end (router from `router-ticket-auth`, account 
 `share-recipients`, this service): logins, roles, limits, revoke events, sync and online status.
 
 Needs XConn with ticket RPC authentication (branch `router-ticket-auth`), released. Until then,
-the `ticket:` line below makes the router refuse its config.
+the `ticket:` line below makes the router refuse its config. The production config is deskconn's
+`deploy/cloud-router/router.yaml`; this is what it adds.
 
 ```yaml
 realms:
@@ -199,8 +200,12 @@ realms:
           - {uri: 'com.deskconn.share.info', match: exact, allow_call: true}
       - name: 'user:cryptosign'
         permissions:
-          # ...existing...
-          - {uri: 'com.deskconn.share.', match: prefix, allow_call: true}
+          # ...existing...; not share.verify, authorize, release or sync
+          - {uri: 'com.deskconn.share.create', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.list', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.received', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.revoke', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.info', match: exact, allow_call: true}
 
 realm_source:
   authentication:

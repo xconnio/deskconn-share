@@ -94,7 +94,11 @@ realms:
       - name: 'user:cryptosign'
         permissions:
           - {uri: 'com.deskconn.desktop.list', match: exact, allow_call: true}
-          - {uri: 'com.deskconn.share.', match: prefix, allow_call: true}
+          - {uri: 'com.deskconn.share.create', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.list', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.received', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.revoke', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.info', match: exact, allow_call: true}
 realm_source:
   control_realm: com.deskconn
   role: 'xconnio:deskconn:router'
