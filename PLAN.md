@@ -17,7 +17,7 @@ metadata only: who, what, when, how many, revoked. The exact contract is [SPEC.m
 | `xconn` | Router: ticket logins checked by an RPC | done on branch `router-ticket-auth`, not merged or released |
 | `deskconn-account-service` | Owns `deskconn.shares` and its migration; `cryptosign.verify` gives named users `share:guest` | done on branch `share-recipients`, not merged |
 | `deskconn/deploy/cloud-router/router.yaml` | Roles and logins for shares (snippet in SPEC.md) | waits for the XConn release |
-| `deskconn` | Daemon serves shares; `desk share` creates and manages them | to do |
+| `deskconn` | Daemon serves shares; `desk share` creates and manages them | done on branch `share`, not merged |
 | `deskconn-share-web` | `share.deskconn.com`, desktop and mobile | to do |
 | `deskconn-web-app` | "Share…" in the file browser, "My shares" | to do |
 
@@ -126,6 +126,6 @@ desk share revoke <id>
 3. ~~Share service~~: this repo.
 4. ~~Account service: named recipients' login~~: branch `share-recipients`.
 5. **`router.yaml`**, after the XConn release.
-6. **Daemon + `desk share`.**
+6. ~~Daemon + `desk share`~~: `deskconn` branch `share`.
 7. **`deskconn-share-web`**, starting with the mobile spike.
 8. **Creating shares in `deskconn-web-app`.**

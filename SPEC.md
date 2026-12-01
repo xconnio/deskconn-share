@@ -45,12 +45,13 @@ No secret in the link: it is useless to anyone but the named users, however it t
 ends sign their ephemeral X25519 key with their Deskconn CryptoSign (Ed25519) key:
 
 1. The recipient logs in, calls `share.info`, and gets `machine_public_key`.
-2. It calls `share.open` with its ephemeral `client_public`, the `client_key` it is logged in
-   with, and `client_signature = Ed25519(login key, "deskconn-share-client" || share_id || client_public)`.
+2. In `share.open`'s first message it sends its ephemeral `public_key`, the `client_key` it is
+   logged in with (hex), and
+   `client_signature = Ed25519(login key, "deskconn-share-client" || share_id || public_key)`.
 3. The daemon gets the recipient's registered keys from `share.authorize`
    (`recipient_keys`), checks that `client_key` is one of them, and verifies the signature.
-4. The daemon answers with `server_public` and
-   `server_signature = Ed25519(machine key, "deskconn-share-server" || share_id || client_public || server_public)`.
+4. The daemon answers with its `public_key` and
+   `signature = Ed25519(machine key, "deskconn-share-server" || share_id || client public_key || server public_key)`.
 5. The recipient verifies it with `machine_public_key`.
 6. Stream keys: `derive_key(X25519(...), label)`, labels as today.
 
@@ -126,34 +127,51 @@ Expired and revoked shares are deleted 90 days later.
 
 ## Daemon
 
-**Shares survive restarts.** The daemon keeps its shares in `~/.deskconn/shares.json`
-(mode 0600, written atomically): `share_id`, kind, path, and for public shares `auth_token_hash`
-and `content_key`. Secret shares keep the secret there too, encrypted with xconn-crypto's
-`encrypt` under `content_key` for public shares. On connecting it calls `share.sync` and drops
-shares not in the answer: revoked or expired while it was away. It drops a share at once when
+Implemented in `deskconn` (branch `share`): `internal/common/share.go` (the wire contract and
+the key vectors, tested), `internal/userd/share.go`, `internal/deskconn/share.go`, and
+`desk share` in `cmd/deskconn/share.go`.
+
+**Shares survive restarts.** The daemon keeps its shares in `~/.deskconn/shares.json` (mode
+0600, written atomically): share id, kind, resolved path or secret, and for public shares
+`auth_token_hash` and `content_key`. It follows the share service on its cloud session: on
+connecting it calls `share.sync` and drops shares not in the answer, except ones added in the
+last 5 minutes (their `share.create` may not have happened yet); it drops a share at once when
 its revoke event arrives.
 
-**What may be shared.** `desk share` and the daemon resolve the path (symlinks too) and refuse it
-unless it is inside a shareable root and outside the denied paths:
-- Shareable roots: the user's home directory, unless `share.roots` in the serve config lists
-  others.
-- Denied: `~/.deskconn`, `~/.ssh`, `~/.gnupg`, and anything `share.deny` in the serve config adds.
-- Checked again when serving: a path that no longer resolves inside a root is refused. Folder
-  shares skip entries that resolve outside the shared folder (symlinks) or into a denied path.
+**Making a share** (CLI, web app): call `com.deskconn.admin.share.add` on the machine (owners
+and admins only; an encrypted call, as file operations are) with
+`{id, kind?, path | secret, auth_token_hash?, content_key?}`. Without a kind, a path is shared
+as a file or folder, whichever it is. The machine answers `{kind, name, size}`. Then call
+`share.create` on the service; if that fails, `com.deskconn.admin.share.remove(id)`.
 
-**`com.deskconn.share.open`** (machine realm, callable by `share:guest`). Arguments: `share_id`,
-then for public shares `ticket`, for named users `client_public, client_key, client_signature`.
+**What may be shared.** The daemon resolves the path, symlinks too, and refuses it unless it
+is inside the user's home directory and outside `~/.deskconn`, `~/.ssh` and `~/.gnupg`. It
+checks again when serving: a path that no longer resolves to the same place is refused.
+Folder listings leave out symlinks, special files and denied paths, and reads only open paths
+inside the folder with no symlink on the way.
 
-1. Find the share. Public shares: check `sha256(ticket)` against its `auth_token_hash`.
-2. Call `share.authorize(share_id, <caller authid>)`. Named recipients: check the signature
-   against `recipient_keys`.
-3. File or folder: complete the key exchange and stream the content; folders zipped as they stream.
-   Secret: return it in the response, encrypted with the stream key.
-4. If a transfer fails before the end, call `share.release(share_id)`.
+**`com.deskconn.share.open`** (machine realm, `share:guest`) returns a byte stream, as the file
+streams do (4-byte big-endian length, then the frame):
 
-**One download = one `share.open`.** Everything inside that session is one download, including
-the byte-range reads a video or audio player makes while seeking. The session ends when the
-recipient closes it or after 4 hours.
+1. Downloader → plaintext JSON `{share_id, public_key, client_key?, client_signature?}`
+   (bytes as base64). `client_*` only for shares to named users.
+2. The daemon checks the share is here and its path still stands, then calls
+   `share.authorize(share_id, <caller authid>)` unless this downloader session already did.
+3. Daemon → plaintext JSON `{public_key, signature?}`, or `{error, message}` with a WAMP error
+   URI (`share_not_found`, `share_expired`, `share_exhausted`, `not_authorized`, …).
+4. Everything after is encrypted with the stream keys, as file streams are. Daemon →
+   `{kind, name, size, entries?, secret?}`: `entries` lists a folder as file transfers do
+   (`rel_path` from the folder's parent); `secret` is a secret share's secret, and the stream
+   ends there.
+5. Files and folders: the downloader sends `{op: "read", rel_path, offset, length}` (rel_path
+   ignored for a file), answered `{ok}` or `{ok: false, error}` and then the bytes, as file
+   reads are, as many times as it likes. Folders are zipped by the downloader as it saves them.
+
+**One download = one downloader session.** The first `share.open` of a WAMP session is counted;
+further streams of that session (a video player seeking opens one each time) are the same
+download, for up to 4 hours. A download that sent nothing (no bytes, no secret) is given back
+with `share.release` when its streams end; one that sent anything stays counted, or stopping
+just short of the end could download a share any number of times.
 
 ## Router (`deskconn/deploy/cloud-router/router.yaml`)
 
