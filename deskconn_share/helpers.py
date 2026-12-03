@@ -1,30 +1,38 @@
 import hashlib
 import hmac
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
+from xconn.async_client import AsyncSession
+from xconn.exception import ApplicationError
+from xconn.types import CallDetails
 
 from deskconn_share import uris
 
 load_dotenv()
 
+log = logging.getLogger(__name__)
+
 CLOUD_REALM = "com.deskconn"
 
-ROLE_USER = "user:cryptosign"
+ROLE_CRYPTOSIGN_USER = "user:cryptosign"
 ROLE_ROUTER = "xconnio:deskconn:router"
 # Holders of a public link, on com.deskconn and on the sender's machine realm (ticket login).
 ROLE_SHARE_GUEST = "share:guest"
-# A machine's daemon on com.deskconn is xconnio:deskconn:desktop:<its authid>.
-ROLE_DESKTOP_PREFIX = "xconnio:deskconn:desktop:"
+# A machine's daemon on com.deskconn.
+ROLE_DESKTOP = "xconnio:deskconn:desktop:{authid}"
 
 TOPIC_SHARE_REVOKE = "com.deskconn.desktop.{machine_id}.share.revoke"
 
 SHARE_URL = os.getenv("DESKCONN_SHARE_URL", "https://share.deskconn.com").rstrip("/")
 DEFAULT_TTL = timedelta(days=7)
-# Expired and revoked shares are kept this long (owners see them in share.list), then deleted.
+# The latest a share may end, from now.
+MAX_TTL = timedelta(days=365)
+# Expired and revoked shares are kept this long (owners see them in share.list), then deleted
+# when their owner next creates a share.
 PURGE_AFTER = timedelta(days=90)
-PURGE_EVERY = timedelta(hours=1)
 # Shares a user may have not yet expired or revoked.
 MAX_ACTIVE_SHARES = 1000
 
@@ -53,11 +61,8 @@ def ticket_matches(ticket: str, stored_hash: str) -> bool:
 
 
 def share_status(share, now: datetime, owner_can_share: bool = True) -> str:
-    """'available', or why a download can't start now: revoked, not_yet, expired or exhausted.
-
-    A share whose owner may no longer share the machine (access removed, or no longer owner or
-    admin) counts as revoked.
-    """
+    """'available', or why a download can't start now. A share whose owner may no longer share
+    from the machine counts as revoked."""
     if share.revoked_at is not None or not owner_can_share:
         return "revoked"
     if share.not_before is not None and now < share.not_before:
@@ -70,5 +75,31 @@ def share_status(share, now: datetime, owner_can_share: bool = True) -> str:
 
 
 def share_link(share_id: str) -> str:
-    """The link to a share for named users. Public links are a token only the sharer has."""
+    """A named share's link. Public links carry a token only the sharer has."""
     return f"{SHARE_URL}/s/{share_id}"
+
+
+def machine_authid(details: CallDetails) -> str:
+    """The caller's machine authid, when the caller is a machine's daemon."""
+    if details.authid is None or details.authrole != ROLE_DESKTOP.format(authid=details.authid):
+        raise ApplicationError(uris.ERROR_USER_NOT_AUTHORIZED, "Only a machine's daemon may call this")
+
+    return details.authid
+
+
+async def machine_online(session: AsyncSession, machine_authid: str) -> bool | None:
+    """Whether the machine's daemon is connected; None if the router couldn't say."""
+    try:
+        reply = await session.call("wamp.session.count").args([ROLE_DESKTOP.format(authid=machine_authid)])
+        return reply.args[0] > 0
+    except Exception:
+        return None
+
+
+async def publish_to_machine(session: AsyncSession, topic: str, machine_authid: str, *args) -> None:
+    """Publishes topic to the machine, logging a failure: it catches up at its next sync."""
+    uri = topic.format(machine_id=machine_authid)
+    try:
+        await session.publish(uri).args(*args).options(acknowledge=True)
+    except Exception:
+        log.exception("couldn't publish %s", uri)
