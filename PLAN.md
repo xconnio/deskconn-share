@@ -15,10 +15,10 @@ metadata only: who, what, when, how many, revoked. The exact contract is [SPEC.m
 |---|---|---|
 | `deskconn-share` (this repo) | Share service: rules and RPCs over the shares table | done |
 | `xconn` | Router: ticket logins checked by an RPC | done on branch `router-ticket-auth`, not merged or released |
-| `deskconn-account-service` | Owns `deskconn.shares` and its migration; `cryptosign.verify` gives named users `share:guest` | done on branch `share-recipients`, not merged |
+| `deskconn-account-service` | Owns `share.shares` and its migration; `cryptosign.verify` gives named users `share:guest` | done on branch `share-recipients`, not merged |
 | `deskconn/deploy/cloud-router/router.yaml` | Roles and logins for shares (snippet in SPEC.md) | waits for the XConn release |
 | `deskconn` | Daemon serves shares; `desk share` creates and manages them | done on branch `share`, not merged |
-| `deskconn-share-web` | `share.deskconn.com`, desktop and mobile | to do |
+| `deskconn-web` `share/` | `share.deskconn.com`, desktop and mobile | to do |
 | `deskconn-web-app` | "Share…" in the file browser, "My shares" | to do |
 
 ## Flow
@@ -56,13 +56,14 @@ Either way the router only relays ciphertext it can't read or alter.
 - Only paths inside the user's home (or configured roots) may be shared, never `~/.ssh`,
   `~/.gnupg` or `~/.deskconn`; symlinks out of a shared folder are skipped.
 - A user may have at most 1000 active shares.
-- Expired and revoked shares are deleted after 90 days (checked hourly).
+- Expired and revoked shares are deleted after 90 days, when their owner next creates a share.
 - Deleting an account takes its email off shares, so a new account with that email can't open them.
 
 ## Types of content
 
 - **File**: the existing file-transfer stream.
-- **Folder**: zipped as it streams.
+- **Folder**: browsed live, one folder at a time, its listing streamed as it's read, with
+  thumbnails and previews; each file saved as it streams. Only the shared folder is reachable.
 - **Zip file**: sent as is.
 - **Video / audio**: previewed through byte-range reads served by a service worker, so seeking works.
 - **Secret**: returned encrypted in the `share.open` response. One download by default.
@@ -70,7 +71,7 @@ Either way the router only relays ciphertext it can't read or alter.
 ## Share service (`deskconn-share`)
 
 - Python + xconn, set up like `deskconn-account-service`. Own process, WAMP authid and role.
-- Uses the account service's Postgres database. The account service owns `deskconn.shares` and
+- Uses the account service's Postgres database. The account service owns `share.shares` and
   its migrations; this service has none. It reads `users`, `desktops`, `desktop_user_access`,
   `principals` and `devices`, and writes only `shares`. `sql/setup.sql` (`make db-setup`) creates
   its database user with exactly that access.
@@ -96,7 +97,7 @@ desk share revoke <id>
 `desk share` prints the link to pass on. Recipients always download through
 `share.deskconn.com`; there is no CLI download.
 
-## Website (`deskconn-share-web`): desktop and mobile
+## Website (`deskconn-web`'s `share/`): desktop and mobile
 
 - **Start with a mobile spike** on real devices, before the rest: WebTransport in iOS Safari,
   and the largest download a service worker can stream to disk there. It decides how much of
@@ -127,5 +128,5 @@ desk share revoke <id>
 4. ~~Account service: named recipients' login~~: branch `share-recipients`.
 5. **`router.yaml`**, after the XConn release.
 6. ~~Daemon + `desk share`~~: `deskconn` branch `share`.
-7. **`deskconn-share-web`**, starting with the mobile spike.
+7. **The share site** (`deskconn-web`'s `share/`), starting with the mobile spike.
 8. **Creating shares in `deskconn-web-app`.**
