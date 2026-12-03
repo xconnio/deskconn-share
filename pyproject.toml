@@ -1,0 +1,36 @@
+[project]
+name = "deskconn-share"
+version = "0.1.0"
+description = "Deskconn Share service"
+requires-python = ">=3.12"
+dependencies = [
+    "sqlalchemy[asyncio]",
+    "asyncpg",
+    "python-dotenv",
+    "pydantic[email]",
+    "xconn[framework]==0.6.0",
+]
+readme = "README.md"
+
+[project.optional-dependencies]
+test = [
+  "ruff",
+  "pytest",
+  "pytest-asyncio",
+  "pyyaml",
+]
+
+[tool.setuptools.packages.find]
+include = ["deskconn_share*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = [".claude"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "E501"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"

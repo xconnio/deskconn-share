@@ -1,0 +1,4 @@
+import os
+
+# Tests must not load real database credentials.
+os.environ["DESKCONN_SHARE_DATABASE_URL"] = "postgresql+asyncpg://test:test@127.0.0.1:1/test"

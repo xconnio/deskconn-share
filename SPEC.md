@@ -1,0 +1,244 @@
+# Deskconn Share: Protocol
+
+What the share service, the desk daemon and CLI, the router config and `deskconn-share-web`
+agree on. See [PLAN.md](PLAN.md) for why.
+
+## Two kinds of share
+
+| | Public | Named users |
+|---|---|---|
+| Link | `https://share.deskconn.com/#<token>` | `https://share.deskconn.com/s/<share_id>` |
+| Works for | anyone who has it | only the named users, logged in |
+| Login | token from the link (ticket), no account | the user's own Deskconn login |
+| Keys from | the link's secret | the user's and the machine's login keys |
+| Service stores | `auth_token_hash` | the users' emails |
+
+Nobody is emailed: the sharer passes the link on (`desk share` prints it; the web app shows it).
+A `#<token>` link is public; a `/s/<share_id>` link asks the user to log in.
+
+`share_id`: 16 random bytes, chosen by the sharing client. The service and RPCs use it as
+base64url without padding (22 characters).
+
+## Public shares: token authentication from the link
+
+The link carries one opaque token, `token = base64url(share_id bytes || secret)` without padding
+(64 characters), so neither part is visible on its own. It is in the fragment, which browsers
+never send to a server, so it stays out of server logs too. The page splits it back into the
+16-byte share id and the 32-byte secret.
+
+`secret`: 32 random bytes. Nothing but the sharer's machine and the link's holders ever has it.
+Derived with xconn-crypto's `derive_key` (HKDF-SHA256, no salt, 32 bytes):
+
+| Name | `info` | Use |
+|---|---|---|
+| `auth_token` | `deskconn-share-auth` | `ticket = base64url(auth_token)` without padding: the ticket login. The service stores `auth_token_hash = hex(sha256(utf8(ticket)))`. |
+| `content_key` | `deskconn-share-content` | Mixed into the stream key exchange. |
+
+**Stream keys:** the existing X25519 exchange (`internal/common/encryption.go`), with
+`content_key` appended to the shared secret: `derive_key(X25519(...) || content_key, label)`,
+labels `frontendToBackend` and `backendToFrontend` as today. Only holders of the link can
+complete it, so a router in the middle can't read or alter the content.
+
+## Named recipients: keys from the logins
+
+No secret in the link: it is useless to anyone but the named users, however it travels. Both
+ends sign their ephemeral X25519 key with their Deskconn CryptoSign (Ed25519) key:
+
+1. The recipient logs in, calls `share.info`, and gets `machine_public_key`.
+2. In `share.open`'s first message it sends its ephemeral `public_key`, the `client_key` it is
+   logged in with (hex), and
+   `client_signature = Ed25519(login key, "deskconn-share-client" || share_id || public_key)`.
+3. The daemon gets the recipient's registered keys from `share.authorize`
+   (`recipient_keys`), checks that `client_key` is one of them, and verifies the signature.
+4. The daemon answers with its `public_key` and
+   `signature = Ed25519(machine key, "deskconn-share-server" || share_id || client public_key || server public_key)`.
+5. The recipient verifies it with `machine_public_key`.
+6. Stream keys: `derive_key(X25519(...), label)`, labels as today.
+
+`share_id` is its UTF-8 bytes; the public keys are the raw 32 bytes.
+
+## Test vectors
+
+Pinned in `tests/test_keys.py`; the Go daemon and the WASM engine must match them.
+
+| Input | Value |
+|---|---|
+| `share_id` | bytes `a0 a1 … af`, as `oKGio6SlpqeoqaqrrK2urw` |
+| `secret` | bytes `00 01 … 1f` |
+| `token` | `oKGio6SlpqeoqaqrrK2urwABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f` |
+| `ticket` | `cpgYcwIQ-_HowGvRJhaOkuWyG8YL1JL07WCGAdYgqC0` |
+| `auth_token_hash` | `f015fdcfef4983f51ab7b23e460a78e5966854cb60a73ac5929794fe75f766e9` |
+| `content_key` | `eb884a7bcf4110ef71d3d22189938cc71cdc037184af105b2cb1fdf4c100e9c1` |
+| with X25519 result = 32 × `11`: `frontendToBackend` | `29f49eef44055eedcad5a23a2407d57a157bf81443e8f4f39a46b775d8266eab` |
+| `backendToFrontend` | `15af2630fb12c0bb4319723a1bb2bcd93d9449e8fc8c0d00ff1b938613d34c50` |
+
+## Roles
+
+| Who | `com.deskconn` | The machine's realm | Daemon's `recipient` |
+|---|---|---|---|
+| Public link holder | ticket: `authid = share_id` → `share:guest`, may call `share.info` only; works for a revoked share, so the page can say so | ticket → `share:guest`, not for a revoked share | `share_id` |
+| Named user | their login → `user:cryptosign` | their login → `share:guest` (account service) | their email |
+
+`share:guest` on a machine realm may only call `share.open`.
+
+## Share service RPCs (realm `com.deskconn`)
+
+Errors are WAMP errors; `io.xconn.error.*` URIs are in `deskconn_share/uris.py`.
+
+| Procedure | Caller | Arguments | Result |
+|---|---|---|---|
+| `com.deskconn.share.create` | `user:cryptosign`, the machine's owner or an admin | `id, desktop_authid, kind, name`; kwargs `size, recipients, auth_token_hash, not_before, not_after, max_downloads` | the share (owner's view) |
+| `com.deskconn.share.list` | `user:cryptosign` | | the caller's shares, newest first, one per argument |
+| `com.deskconn.share.received` | `user:cryptosign` | | shares naming the caller, not revoked, one per argument |
+| `com.deskconn.share.revoke` | `user:cryptosign`, the share's owner | `share_id` | publishes the revoke topic |
+| `com.deskconn.share.info` | `share:guest` (its own share), owner, named recipient | `share_id` | recipient's view, below |
+| `com.deskconn.share.verify` | `xconnio:deskconn:router` | `authid, ticket, realm` | `{authid, authrole: "share:guest"}` |
+| `com.deskconn.share.authorize` | the share's machine | `share_id, recipient` | `{recipient_keys}`; counts one download, or raises why it can't start |
+| `com.deskconn.share.release` | the share's machine | `share_id` | gives back the download |
+| `com.deskconn.share.sync` | a machine | | ids of its shares that are available or not yet available |
+
+`share.create`:
+- `kind`: `file`, `folder` or `secret`.
+- Exactly one of `recipients` (up to 50 user emails: a share for named users) or
+  `auth_token_hash` (a public share).
+- Times are ISO 8601 with a timezone. `not_after` defaults to 7 days after `not_before`, or after now.
+- `max_downloads`: omitted means unlimited, except for secrets, where it means 1.
+- Only the machine's owner and admins may share; members get `user_not_authorized`.
+- A user may have at most 1000 shares that are neither expired nor revoked (`share_limit`).
+
+Status (`status` in views; `share.authorize` raises the matching error):
+
+| Status | Error | When |
+|---|---|---|
+| `available` | | |
+| `not_yet` | `share_not_yet_available` | before `not_before` |
+| `expired` | `share_expired` | from `not_after` |
+| `exhausted` | `share_exhausted` | `downloads` reached `max_downloads` |
+| `revoked` | `share_revoked` | revoked, or the owner is no longer the machine's owner or an admin |
+
+Recipient's view (`share.info`): `id, status, kind, name, size, sender_name, sender_email,
+realm, machine_public_key, online, link, not_before, not_after, max_downloads, downloads`.
+`online` is whether the machine's daemon is connected to the router (`null` if unknown; `share.received`
+always gives `null`). `link` is set for named recipients only.
+
+Expired and revoked shares are deleted 90 days later.
+
+**Revoke topic:** `com.deskconn.desktop.<machine authid>.share.revoke`, argument `share_id`.
+
+## Daemon
+
+Implemented in `deskconn` (branch `share`): `internal/common/share.go` (the wire contract and
+the key vectors, tested), `internal/userd/share.go`, `internal/deskconn/share.go`, and
+`desk share` in `cmd/deskconn/share.go`.
+
+**Shares survive restarts.** The daemon keeps its shares in `~/.deskconn/shares.json` (mode
+0600, written atomically): share id, kind, resolved path or secret, and for public shares
+`auth_token_hash` and `content_key`. It follows the share service on its cloud session: on
+connecting it calls `share.sync` and drops shares not in the answer, except ones added in the
+last 5 minutes (their `share.create` may not have happened yet); it drops a share at once when
+its revoke event arrives.
+
+**Making a share** (CLI, web app): call `com.deskconn.admin.share.add` on the machine (owners
+and admins only; an encrypted call, as file operations are) with
+`{id, kind?, path | secret, auth_token_hash?, content_key?}`. Without a kind, a path is shared
+as a file or folder, whichever it is. The machine answers `{kind, name, size}`. Then call
+`share.create` on the service; if that fails, `com.deskconn.admin.share.remove(id)`.
+
+**What may be shared.** The daemon resolves the path, symlinks too, and refuses it unless it
+is inside the user's home directory and outside `~/.deskconn`, `~/.ssh` and `~/.gnupg`. It
+checks again when serving: a path that no longer resolves to the same place is refused.
+Folder listings leave out symlinks, special files and denied paths, and reads only open paths
+inside the folder with no symlink on the way.
+
+**`com.deskconn.share.open`** (machine realm, `share:guest`) returns a byte stream, as the file
+streams do (4-byte big-endian length, then the frame):
+
+1. Downloader → plaintext JSON `{share_id, public_key, client_key?, client_signature?}`
+   (bytes as base64). `client_*` only for shares to named users.
+2. The daemon checks the share is here and its path still stands, then calls
+   `share.authorize(share_id, <caller authid>)` unless this downloader session already did.
+3. Daemon → plaintext JSON `{public_key, signature?}`, or `{error, message}` with a WAMP error
+   URI (`share_not_found`, `share_expired`, `share_exhausted`, `not_authorized`, …).
+4. Everything after is encrypted with the stream keys, as file streams are. Daemon →
+   `{kind, name, size, entries?, secret?}`: `entries` lists a folder as file transfers do
+   (`rel_path` from the folder's parent); `secret` is a secret share's secret, and the stream
+   ends there.
+5. Files and folders: the downloader sends `{op: "read", rel_path, offset, length}` (rel_path
+   ignored for a file), answered `{ok}` or `{ok: false, error}` and then the bytes, as file
+   reads are, as many times as it likes. Folders are zipped by the downloader as it saves them.
+
+**One download = one downloader session.** The first `share.open` of a WAMP session is counted;
+further streams of that session (a video player seeking opens one each time) are the same
+download, for up to 4 hours. A download that sent nothing (no bytes, no secret) is given back
+with `share.release` when its streams end; one that sent anything stays counted, or stopping
+just short of the end could download a share any number of times.
+
+## Router (`deskconn/deploy/cloud-router/router.yaml`)
+
+The snippet below was run end to end (router from `router-ticket-auth`, account service from
+`share-recipients`, this service): logins, roles, limits, revoke events, sync and online status.
+
+Needs XConn with ticket RPC authentication (branch `router-ticket-auth`), released. Until then,
+the `ticket:` line below makes the router refuse its config. The production config is deskconn's
+`deploy/cloud-router/router.yaml`; this is what it adds.
+
+```yaml
+realms:
+  - name: com.deskconn
+    roles:
+      - name: 'xconnio:deskconn:cloud:service:share'
+        permissions:
+          - {uri: 'com.deskconn.share.', match: prefix, allow_register: true}
+          - {uri: 'com.deskconn.desktop.*.share.revoke', match: wildcard, allow_publish: true}
+          - {uri: 'wamp.session.count', match: exact, allow_call: true}
+      - name: 'xconnio:deskconn:router'
+        permissions:
+          # ...existing...
+          - {uri: 'com.deskconn.share.verify', match: exact, allow_call: true}
+      - name: 'share:guest'
+        permissions:
+          - {uri: 'com.deskconn.share.info', match: exact, allow_call: true}
+      - name: 'user:cryptosign'
+        permissions:
+          # ...existing...; not share.verify, authorize, release or sync
+          - {uri: 'com.deskconn.share.create', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.list', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.received', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.revoke', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.info', match: exact, allow_call: true}
+
+realm_source:
+  authentication:
+    ticket: com.deskconn.share.verify
+    control_roles: ['user:cra', 'user:cryptosign', 'share:guest']
+    realm_roles:
+      - name: 'share:guest'
+        permissions:
+          - {uri: 'com.deskconn.share.open', match: exact, allow_call: true}
+          # plus the io.xconn.peer.* entries user:member has, for the direct path
+    control_machine_role:
+      permissions:
+        # ...existing...
+        - {uri: 'com.deskconn.share.authorize', match: exact, allow_call: true}
+        - {uri: 'com.deskconn.share.release', match: exact, allow_call: true}
+        - {uri: 'com.deskconn.share.sync', match: exact, allow_call: true}
+        - {uri: 'com.deskconn.desktop.{authid}.share.revoke', match: exact, allow_subscribe: true}
+
+authenticators:
+  cryptosign:
+    - authid: deskconn-share-service
+      realm: com.deskconn
+      role: 'xconnio:deskconn:cloud:service:share'
+      authorized_keys: ['<public key of DESKCONN_SHARE_PRIVATE_KEY>']
+```
+
+## Account service
+
+Done on branch `share-recipients`:
+- **Owns the `deskconn.shares` table**: its model and Alembic migration (`add shares`). This
+  service has no migrations; `sql/setup.sql` gives its database user read access to the account
+  tables it needs and read/write access to `deskconn.shares`.
+- Deleting an account takes its email off every share, and deletes shares that were only for
+  it, so a new account made later with that email can't open them.
+- `cryptosign.verify`, on a machine realm: a verified user without access to the machine who is
+  named on a live share on it gets `share:guest`.
