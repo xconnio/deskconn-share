@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import logging
@@ -21,12 +22,17 @@ ROLE_CRYPTOSIGN_USER = "user:cryptosign"
 ROLE_ROUTER = "xconnio:deskconn:router"
 # Holders of a public link, on com.deskconn and on the sender's machine realm (ticket login).
 ROLE_SHARE_GUEST = "share:guest"
+# The anonymous login the share site (and `desk auth login`) start with, on com.deskconn.
+ROLE_ANONYMOUS_CLI = "xconnio:deskconn:app:cli"
 # A machine's daemon on com.deskconn.
 ROLE_DESKTOP = "xconnio:deskconn:desktop:{authid}"
 
 TOPIC_SHARE_REVOKE = "com.deskconn.desktop.{machine_id}.share.revoke"
 
 SHARE_URL = os.getenv("DESKCONN_SHARE_URL", "https://share.deskconn.com").rstrip("/")
+# How long the share site has to redeem a sign-in code.
+SIGN_IN_TTL = timedelta(minutes=2)
+PROCEDURE_ADD_PRINCIPAL = "com.deskconn.account.share.principal.add"
 DEFAULT_TTL = timedelta(days=7)
 # The latest a share may end, from now.
 MAX_TTL = timedelta(days=365)
@@ -58,6 +64,15 @@ def hash_ticket(ticket: str) -> str:
 
 def ticket_matches(ticket: str, stored_hash: str) -> bool:
     return hmac.compare_digest(hash_ticket(ticket), stored_hash)
+
+
+def pkce_challenge(verifier: str) -> str:
+    """base64url(sha256(verifier)), unpadded: what the share site sends before signing in."""
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+
+
+def verifier_matches(verifier: str, challenge: str) -> bool:
+    return hmac.compare_digest(pkce_challenge(verifier), challenge)
 
 
 def share_status(share, now: datetime, owner_can_share: bool = True) -> str:

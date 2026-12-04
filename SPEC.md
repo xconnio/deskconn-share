@@ -81,6 +81,24 @@ Pinned in `tests/test_keys.py`; the Go daemon and the WASM engine must match the
 
 `share:guest` on a machine realm may only call `share.open`.
 
+### Signing in to the share site
+
+The share site is its own origin, so it keeps its own login key. It signs in through the web app,
+as OAuth's authorization code with PKCE:
+
+1. It makes a key and a random `verifier`, kept in the tab (sessionStorage), and sends the user to
+   the web app's `/share/authorize?challenge=base64url(sha256(verifier))&state=…`.
+2. The web app, signed in (signing in first if need be), calls `share.signin.authorize(challenge)`
+   and sends the code back to the share site's `/signin#code=…&state=…`: always to its configured
+   address, never to one from the link, and in the fragment, which no server sees.
+3. The share site checks `state` is its tab's and calls `share.signin.redeem(code, verifier,
+   public_key)` (anonymous, as `deskconn-cli`). The share service checks the verifier and has the
+   account service register the key as the user's login (`account.share.principal.add`, which
+   only the share service may call).
+
+The key never travels in a link, and a code is used once (a wrong verifier uses it up too) within
+two minutes, so a link someone else made, or a code sent to another browser, signs nobody in.
+
 ## Share service RPCs (realm `com.deskconn`)
 
 Errors are WAMP errors; `io.xconn.error.*` URIs are in `deskconn_share/uris.py`.
@@ -95,6 +113,8 @@ Errors are WAMP errors; `io.xconn.error.*` URIs are in `deskconn_share/uris.py`.
 | `com.deskconn.share.verify` | `xconnio:deskconn:router` | `authid, ticket, realm` | `{authid, authrole: "share:guest"}`; on the machine's realm only while the share isn't revoked and its owner may still share |
 | `com.deskconn.share.authorize` | the share's machine | `share_id, recipient` | `{recipient_keys, download, limited}`; counts one download (`download`: its number, never handed out again; `limited`: the share has a download limit), or raises why it can't start |
 | `com.deskconn.share.release` | the share's machine | `share_id`; kwarg `download` | gives back the download, only while `download` is the latest number; a release moves the number on, so a retried release gives back nothing, never a later download |
+| `com.deskconn.share.signin.authorize` | `user:cryptosign`, verified | `challenge` | `{code}`, for the share site to redeem within two minutes |
+| `com.deskconn.share.signin.redeem` | `xconnio:deskconn:app:cli` (anonymous) | `code, verifier, public_key` | `{authid, expires_at}`: the key is now the user's login; raises `share_sign_in_invalid` |
 | `com.deskconn.share.sync` | a machine | | ids of its shares that are neither revoked nor expired (used-up ones stay: a download may be released) |
 
 `share.create`:
@@ -224,6 +244,11 @@ realms:
           - {uri: 'com.deskconn.share.', match: prefix, allow_register: true}
           - {uri: 'com.deskconn.desktop.*.share.revoke', match: wildcard, allow_publish: true}
           - {uri: 'wamp.session.count', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.account.share.principal.add', match: exact, allow_call: true}
+      - name: 'xconnio:deskconn:app:cli'
+        permissions:
+          # ...existing...
+          - {uri: 'com.deskconn.share.signin.redeem', match: exact, allow_call: true}
       - name: 'xconnio:deskconn:router'
         permissions:
           # ...existing...
@@ -239,6 +264,7 @@ realms:
           - {uri: 'com.deskconn.share.received', match: exact, allow_call: true}
           - {uri: 'com.deskconn.share.revoke', match: exact, allow_call: true}
           - {uri: 'com.deskconn.share.info', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.signin.authorize', match: exact, allow_call: true}
 
 realm_source:
   authentication:

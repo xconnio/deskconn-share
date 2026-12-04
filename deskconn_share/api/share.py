@@ -1,3 +1,4 @@
+import secrets
 from typing import Annotated
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +11,7 @@ from deskconn_share.database.database import get_database
 from deskconn_share.database.backend import share as share_backend
 from deskconn_share.database.backend import user as user_backend
 from deskconn_share.database.backend import desktop as desktop_backend
+from deskconn_share.database.backend import sign_in as sign_in_backend
 
 component = Component()
 
@@ -174,3 +176,46 @@ async def sync(details: CallDetails, db: Annotated[AsyncSession, Depends(get_dat
         return []
 
     return [s.id for s in await share_backend.list_machine_shares(db, db_desktop.id, helpers.utcnow())]
+
+
+# The share site (share.deskconn.com) signing in through the web app, as OAuth's authorization code
+# with PKCE (SPEC.md): the web app, signed in, gets a code for the share site's challenge and sends
+# it back to the share site, which redeems it with its verifier and the key to register. So a key
+# reaches an account only from the browser tab that started the sign-in.
+@component.register(
+    "com.deskconn.share.signin.authorize",
+    response_model=schemas.SignInCode,
+    allowed_roles=[helpers.ROLE_CRYPTOSIGN_USER],
+)
+async def signin_authorize(
+    rs: schemas.SignInAuthorize, details: CallDetails, db: Annotated[AsyncSession, Depends(get_database)]
+):
+    db_user = await user_backend.get_verified_user(db, details.authid)
+
+    now = helpers.utcnow()
+    # Codes nobody redeemed are deleted here.
+    await sign_in_backend.purge_sign_ins(db, now)
+    code = secrets.token_urlsafe(32)
+    await sign_in_backend.create_sign_in(
+        db, helpers.hash_ticket(code), rs.challenge, db_user, now + helpers.SIGN_IN_TTL
+    )
+    return schemas.SignInCode(code=code)
+
+
+@component.register(
+    "com.deskconn.share.signin.redeem",
+    response_model=schemas.SignInRedeemed,
+    allowed_roles=[helpers.ROLE_ANONYMOUS_CLI],
+)
+async def signin_redeem(rs: schemas.SignInRedeem, db: Annotated[AsyncSession, Depends(get_database)]):
+    # Taken before the verifier is checked: a wrong one uses the code up, so it can't be guessed at.
+    db_sign_in = await sign_in_backend.take_sign_in(db, helpers.hash_ticket(rs.code))
+    valid = db_sign_in is not None and db_sign_in.expires_at > helpers.utcnow()
+    valid = valid and helpers.verifier_matches(rs.verifier, db_sign_in.challenge)
+    db_user = await user_backend.get_user_by_id(db, db_sign_in.user_id) if valid else None
+    if db_user is None or not db_user.is_verified:
+        raise ApplicationError(uris.ERROR_SIGN_IN_INVALID, "This sign-in has expired or was already used")
+
+    # The account service registers the key, and tells the user's machines about it.
+    reply = await component.session.call(helpers.PROCEDURE_ADD_PRINCIPAL).args(db_user.email, rs.public_key)
+    return schemas.SignInRedeemed(authid=db_user.email, expires_at=reply.args[0]["expires_at"])

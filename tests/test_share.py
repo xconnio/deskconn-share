@@ -526,3 +526,78 @@ async def test_create_share_with_an_id_taken_meanwhile_says_so():
     db.execute = AsyncMock(return_value=MagicMock(scalar=lambda: False))
     with pytest.raises(IntegrityError):
         await share_backend.create_share(db, data, SimpleNamespace(id=uuid.uuid4()), SimpleNamespace(id=uuid.uuid4()))
+
+
+VERIFIER = "v" * 43
+SIGNIN_USER = SimpleNamespace(id=uuid.uuid4(), email="a@example.com", is_verified=True)
+AS_USER = {"caller_authid": SIGNIN_USER.email, "caller_authrole": helpers.ROLE_CRYPTOSIGN_USER}
+AS_SHARE_SITE = {"caller_authid": "deskconn-cli", "caller_authrole": helpers.ROLE_ANONYMOUS_CLI}
+
+
+@pytest.fixture
+def sign_ins(monkeypatch, router_session):
+    """The sign-ins table, in memory; the account service answers the key's registration."""
+    table = {}
+
+    async def create_sign_in(_, code_hash, challenge, user, expires_at):
+        table[code_hash] = SimpleNamespace(challenge=challenge, user_id=user.id, expires_at=expires_at)
+
+    async def take_sign_in(_, code_hash):
+        return table.pop(code_hash, None)
+
+    monkeypatch.setattr(api.sign_in_backend, "purge_sign_ins", AsyncMock())
+    monkeypatch.setattr(api.sign_in_backend, "create_sign_in", create_sign_in)
+    monkeypatch.setattr(api.sign_in_backend, "take_sign_in", take_sign_in)
+    monkeypatch.setattr(api.user_backend, "get_verified_user", AsyncMock(return_value=SIGNIN_USER))
+    monkeypatch.setattr(api.user_backend, "get_user_by_id", AsyncMock(return_value=SIGNIN_USER))
+    router_session.call.return_value.args.return_value = Sent(
+        SimpleNamespace(args=[{"expires_at": "2027-01-01T00:00:00+00:00"}])
+    )
+    return table
+
+
+def signin_authorize(call, challenge=None, details=AS_USER):
+    return call("com.deskconn.share.signin.authorize", [challenge or helpers.pkce_challenge(VERIFIER)], details)
+
+
+def signin_redeem(call, code, verifier=VERIFIER, details=AS_SHARE_SITE):
+    return call("com.deskconn.share.signin.redeem", [code, verifier, "ab" * 32], details)
+
+
+@pytest.mark.asyncio
+async def test_sign_in_registers_the_key_with_the_verifier_once(call, sign_ins, router_session):
+    code = (await signin_authorize(call)).args[0]["code"]
+    # Only its hash is kept.
+    assert list(sign_ins) == [helpers.hash_ticket(code)]
+
+    result = await signin_redeem(call, code)
+    assert result.args[0] == {"authid": SIGNIN_USER.email, "expires_at": "2027-01-01T00:00:00+00:00"}
+    assert router_session.call.call_args.args == (helpers.PROCEDURE_ADD_PRINCIPAL,)
+    assert router_session.call.return_value.args.call_args.args == (SIGNIN_USER.email, "ab" * 32)
+    await raises(uris.ERROR_SIGN_IN_INVALID, signin_redeem(call, code))
+
+
+@pytest.mark.asyncio
+async def test_sign_in_refuses_a_wrong_verifier_and_an_expired_code(call, sign_ins, router_session):
+    code = (await signin_authorize(call)).args[0]["code"]
+    # A wrong verifier uses the code up.
+    await raises(uris.ERROR_SIGN_IN_INVALID, signin_redeem(call, code, verifier="w" * 43))
+    await raises(uris.ERROR_SIGN_IN_INVALID, signin_redeem(call, code))
+    await raises(uris.ERROR_SIGN_IN_INVALID, signin_redeem(call, "made-up"))
+
+    code = (await signin_authorize(call)).args[0]["code"]
+    sign_ins[helpers.hash_ticket(code)].expires_at = helpers.utcnow()
+    await raises(uris.ERROR_SIGN_IN_INVALID, signin_redeem(call, code))
+    router_session.call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sign_in_is_authorized_by_users_and_redeemed_by_the_share_site(call, sign_ins, router_session):
+    with pytest.raises(ApplicationError):
+        await signin_authorize(call, challenge="short")
+    with pytest.raises(ApplicationError):
+        await signin_authorize(call, details=AS_SHARE_SITE)
+    code = (await signin_authorize(call)).args[0]["code"]
+    with pytest.raises(ApplicationError):
+        await signin_redeem(call, code, details=AS_USER)
+    router_session.call.assert_not_called()
