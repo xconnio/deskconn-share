@@ -23,6 +23,8 @@ ShareId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{22}$")]
 Sha256Hex = Annotated[str, StringConstraints(to_lower=True, pattern=r"^[0-9a-f]{64}$")]
 # base64url(sha256(verifier)), unpadded: a PKCE challenge.
 Challenge = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
+# An Ed25519 public key, hex.
+PublicKeyHex = Annotated[str, StringConstraints(to_lower=True, pattern=r"^[0-9a-f]{64}$")]
 
 
 def bare_email(value: str) -> str:
@@ -117,6 +119,17 @@ class ShareGuestLogin(BaseModel):
     authrole: str
 
 
+class ShareAuthorize(BaseModel):
+    """share.authorize's call, from the share's machine: share_id and recipient positionally."""
+
+    share_id: str
+    # The downloader's authid on the machine realm.
+    recipient: str
+    # For a named share, the key the downloader signed with: over a direct connection to the
+    # machine the authid is only claimed.
+    client_key: PublicKeyHex | None = None
+
+
 class ShareAuthorized(BaseModel):
     """share.authorize's answer: download is this download's number, for share.release."""
 
@@ -143,7 +156,7 @@ class SignInCode(BaseModel):
 class SignInRedeem(BaseModel):
     code: str
     verifier: Annotated[str, StringConstraints(min_length=43, max_length=128)]
-    public_key: Annotated[str, StringConstraints(to_lower=True, pattern=r"^[0-9a-f]{64}$")]
+    public_key: PublicKeyHex
 
 
 class SignInRedeemed(BaseModel):

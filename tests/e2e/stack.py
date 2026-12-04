@@ -8,7 +8,8 @@ production config (only its listeners and service keys changed), plus:
 and checks what the browser downloads is what was shared, byte for byte.
 
 `make e2e-stack`; needs what run.py does, and Go, Node and Chrome:
-  DESKCONN_DIR          a deskconn checkout (default ../deskconn), branch share
+  DESKCONN_DIR          a deskconn checkout (default ../deskconn)
+  XCONN_ROUTER          as run.py, but a router that reads deskconn's config (xconn 0.8.1 or later)
   WEB_APP_DIR           a deskconn-web-app checkout with node_modules (default ../deskconn-web-app)
   CHROME                Chrome or Chromium (default /usr/bin/google-chrome)
 """
@@ -42,16 +43,15 @@ def router_config(cert: str, key: str) -> str:
     """deskconn's production router config, listening here instead, with this run's service keys."""
     with open(os.path.join(DESKCONN, "deploy", "cloud-router", "router.yaml")) as f:
         config = yaml.safe_load(f)
-    tls = {"certificate": cert, "key": key}
-    config["transports"] = [
-        {"type": "websocket", "listener": "tcp", "address": f"127.0.0.1:{PORT}", "serializers": ["json", "cbor"]},
-        {"type": "quic", "listener": "udp", "address": f"127.0.0.1:{QUIC_PORT}", "tls": tls},
-        {"type": "webtransport", "listener": "udp", "address": f"127.0.0.1:{WT_PORT}", "path": "/wamp", "tls": tls},
-    ]
+    config["listen"] = {
+        "websocket": {"address": f"127.0.0.1:{PORT}", "serializers": ["json", "cbor"]},
+        "quic": {"address": f"127.0.0.1:{QUIC_PORT}", "cert": cert, "key": key},
+        "webtransport": {"address": f"127.0.0.1:{WT_PORT}", "path": "/wamp", "cert": cert, "key": key},
+    }
     keys = {"deskconn-account-service": K["account"]["public"], "deskconn-share-service": K["share"]["public"]}
-    for authenticator in config["authenticators"]["cryptosign"]:
-        if authenticator["authid"] in keys:
-            authenticator["authorized_keys"] = [keys[authenticator["authid"]]]
+    for user in config["realms"]["com.deskconn"]["users"]:
+        if user["authid"] in keys:
+            user["authorized_keys"] = [keys[user["authid"]]]
     return yaml.safe_dump(config, sort_keys=False)
 
 
@@ -254,8 +254,9 @@ def scenario(tmp: str, start, desk: str):
                 "name": "named",
                 "url": local(named),
                 "login": login_of("recipient"),
-                # Browsed live: into the folder's trip/, then one of its files.
-                "click": ["trip", "b.txt"],
+                # Browsed live: into the folder's trip/, then one of its files, which shows as text
+                # first, with a Download button.
+                "click": ["trip", "b.txt", "Download"],
                 "saveAs": os.path.join(downloads, "b.txt"),
             },
             {"name": "named, signed out", "url": local(named), "waitText": "Sign in to open this share"},

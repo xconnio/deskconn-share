@@ -139,22 +139,27 @@ async def verify(authid: str, ticket: str, realm: str, db: Annotated[AsyncSessio
 
 @component.register("com.deskconn.share.authorize", response_model=schemas.ShareAuthorized)
 async def authorize(
-    share_id: str, recipient: str, details: CallDetails, db: Annotated[AsyncSession, Depends(get_database)]
+    rs: schemas.ShareAuthorize, details: CallDetails, db: Annotated[AsyncSession, Depends(get_database)]
 ):
-    """Counts a download about to start. recipient is the downloader's authid on the machine realm."""
-    db_share = await share_backend.get_machine_share(db, share_id, helpers.machine_authid(details))
+    """Counts a download about to start; a named share's, only with a key of the recipient's."""
+    db_share = await share_backend.get_machine_share(db, rs.share_id, helpers.machine_authid(details))
 
     now = helpers.utcnow()
     status = helpers.share_status(db_share, now, db_share.owner_can_share)
     if status != helpers.STATUS_AVAILABLE:
-        raise ApplicationError(helpers.STATUS_ERRORS[status], f"Share '{share_id}' is {status}")
+        raise ApplicationError(helpers.STATUS_ERRORS[status], f"Share '{rs.share_id}' is {status}")
 
-    allowed = recipient in db_share.recipients if db_share.recipients else recipient == db_share.id
+    allowed = rs.recipient in db_share.recipients if db_share.recipients else rs.recipient == db_share.id
     if not allowed:
-        raise ApplicationError(uris.ERROR_USER_NOT_AUTHORIZED, f"'{recipient}' may not download share '{share_id}'")
+        raise ApplicationError(
+            uris.ERROR_USER_NOT_AUTHORIZED, f"'{rs.recipient}' may not download share '{rs.share_id}'"
+        )
 
     # Named recipients' keys, to check their signature in the key exchange.
-    keys = await user_backend.get_user_public_keys(db, recipient, now) if db_share.recipients else []
+    keys = await user_backend.get_user_public_keys(db, rs.recipient, now) if db_share.recipients else []
+    if rs.client_key and rs.client_key not in keys:
+        raise ApplicationError(uris.ERROR_USER_NOT_AUTHORIZED, f"That key isn't one of '{rs.recipient}''s")
+
     download = await share_backend.count_download(db, db_share)
     return schemas.ShareAuthorized(recipient_keys=keys, download=download, limited=db_share.max_downloads is not None)
 

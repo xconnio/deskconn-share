@@ -261,6 +261,14 @@ async def test_authorize_named_recipients_returns_their_keys(monkeypatch, call, 
     assert keys.call_args.args[:2] == (db, "a@example.com")
     assert share.downloads == 1
 
+    # Over a direct connection the machine passes the key the downloader signed with: one that
+    # isn't the recipient's is refused, and not counted.
+    with_key = {"client_key": "ef" * 32}
+    await raises(uris.ERROR_USER_NOT_AUTHORIZED, call(authorize, [SHARE_ID, "a@example.com"], AS_MACHINE, with_key))
+    assert share.downloads == 1
+    await call(authorize, [SHARE_ID, "a@example.com"], AS_MACHINE, {"client_key": "cd" * 32})
+    assert share.downloads == 2
+
 
 @pytest.mark.asyncio
 async def test_sync_keeps_what_may_be_downloaded_again(monkeypatch, call):
