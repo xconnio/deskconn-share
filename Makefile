@@ -1,4 +1,4 @@
-.PHONY: install_uv setup format lint test e2e e2e-stack clean run db-setup build-docker run-docker
+.PHONY: install_uv setup format lint test e2e e2e-stack clean run db-setup build-docker push-docker run-docker
 
 IMAGE := xconnio/deskconn-share
 VERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
@@ -44,13 +44,19 @@ run:
 	./.venv/bin/python main.py
 
 # Creates this service's database user in the account service's database, after the account
-# service's migrations (which create deskconn.shares).
+# service's migrations (which create share.shares).
 db-setup:
 	docker exec -i $(POSTGRES_CONTAINER) psql -v ON_ERROR_STOP=1 -U postgres -d deskconn_account_service \
 		-v share_db_user="$(SHARE_DB_USER)" -v share_db_password="$(SHARE_DB_PASSWORD)" < sql/setup.sql
 
+DOCKER_BUILD := docker buildx build -t $(IMAGE):$(VERSION) -t $(IMAGE):latest
+
 build-docker:
-	docker buildx build -t $(IMAGE):$(VERSION) -t $(IMAGE):latest --platform linux/amd64,linux/arm64 .
+	$(DOCKER_BUILD) --platform linux/amd64,linux/arm64 .
+
+push-docker:
+	@[ "$$CI" = true ] || { echo "push-docker only runs in CI"; exit 1; }
+	$(DOCKER_BUILD) --platform linux/amd64,linux/arm64 --push .
 
 run-docker:
 	docker compose up deskconn-share

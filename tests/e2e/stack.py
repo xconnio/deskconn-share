@@ -4,12 +4,12 @@ Everything run.py starts (Postgres, the router, both services), with the router 
 production config (only its listeners and service keys changed), plus:
   - the machine's daemon (`desk serve`), with a home folder of test files
   - `desk share` to share a file, a folder for a named user and a secret, list and revoke
-  - deskconn-share-web, built and served, opening the links in headless Chrome
+  - the share site (deskconn-web-app's share/), built and served, opening the links in headless Chrome
 and checks what the browser downloads is what was shared, byte for byte.
 
 `make e2e-stack`; needs what run.py does, and Go, Node and Chrome:
   DESKCONN_DIR          a deskconn checkout (default ../deskconn), branch share
-  SHARE_WEB_DIR         a deskconn-share-web checkout with node_modules (default ../deskconn-share-web)
+  WEB_APP_DIR           a deskconn-web-app checkout with node_modules (default ../deskconn-web-app)
   CHROME                Chrome or Chromium (default /usr/bin/google-chrome)
 """
 
@@ -22,7 +22,6 @@ import subprocess
 import sys
 import threading
 import time
-import zipfile
 from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -34,7 +33,7 @@ import run  # noqa: E402
 from run import K, PORT, REPO, as_user, call, check, psql  # noqa: E402
 
 DESKCONN = os.environ.get("DESKCONN_DIR", os.path.join(REPO, "..", "deskconn"))
-SHARE_WEB = os.environ.get("SHARE_WEB_DIR", os.path.join(REPO, "..", "deskconn-share-web"))
+WEB_APP = os.environ.get("WEB_APP_DIR", os.path.join(REPO, "..", "deskconn-web-app"))
 QUIC_PORT, WT_PORT, WEB_PORT = 18091, 18092, 18093
 WEB = f"http://127.0.0.1:{WEB_PORT}"
 
@@ -75,7 +74,10 @@ def build(tmp: str) -> tuple[str, str]:
     subprocess.run(["go", "build", "-o", desk, "./cmd/deskconn"], cwd=DESKCONN, check=True)
     web = os.path.join(tmp, "web")
     subprocess.run(
-        ["npx", "vite", "build", "--outDir", web, "--emptyOutDir"], cwd=SHARE_WEB, check=True, capture_output=True
+        ["npx", "vite", "build", "--config", "share/vite.config.ts", "--outDir", web, "--emptyOutDir"],
+        cwd=WEB_APP,
+        check=True,
+        capture_output=True,
     )
     return desk, web
 
@@ -151,15 +153,16 @@ def local(link: str) -> str:
 
 
 def browser(steps: list[dict]) -> dict[str, dict]:
-    out = subprocess.run(
-        ["node", "tests/e2e/browser.mjs", json.dumps({"steps": steps})],
-        cwd=SHARE_WEB,
-        check=True,
+    done = subprocess.run(
+        ["node", "share/tests/e2e/browser.mjs", json.dumps({"steps": steps})],
+        cwd=WEB_APP,
         capture_output=True,
         text=True,
         timeout=300,
-    ).stdout
-    return {r["name"]: r for r in json.loads(out)}
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"the browser failed:\n{done.stderr}")
+    return {r["name"]: r for r in json.loads(done.stdout)}
 
 
 def login_of(name: str) -> dict:
@@ -251,8 +254,9 @@ def scenario(tmp: str, start, desk: str):
                 "name": "named",
                 "url": local(named),
                 "login": login_of("recipient"),
-                "click": "Download as ZIP",
-                "saveAs": os.path.join(downloads, "photos.zip"),
+                # Browsed live: into the folder's trip/, then one of its files.
+                "click": ["trip", "b.txt"],
+                "saveAs": os.path.join(downloads, "b.txt"),
             },
             {"name": "named, signed out", "url": local(named), "waitText": "Sign in to open this share"},
             {
@@ -282,9 +286,12 @@ def scenario(tmp: str, start, desk: str):
     check(
         "browser downloads the public file, byte for byte", got == content["Documents/report.bin"], f"{len(got)} bytes"
     )
+    saved = os.path.join(downloads, "b.txt")
+    with open(saved, "rb") if os.path.exists(saved) else open(os.devnull, "rb") as f:
+        got = f.read()
     check(
-        "named user downloads the folder as a ZIP",
-        zip_matches(os.path.join(downloads, "photos.zip"), content),
+        "named user browses the folder and downloads a file from it",
+        got == content["Documents/photos/trip/b.txt"],
         results["named"].get("error", ""),
     )
     for name in ("named, signed out", "named, someone else", "shared with me", "cut short", "wrong secret"):
@@ -292,11 +299,15 @@ def scenario(tmp: str, start, desk: str):
     check("secret revealed", "the wifi password" in results["secret"]["text"], results["secret"].get("text"))
     check("a secret is revealed once", not results["secret again"].get("error"), results["secret again"]["text"])
 
-    counts = psql(f"SELECT id, downloads FROM deskconn.shares WHERE id IN ('{public_id}','{named_id}') ORDER BY id")
+    # Byte order, as sorted() gives: the database's collation would skip a leading "-".
+    counts = psql(
+        f"SELECT id, downloads FROM share.shares WHERE id IN ('{public_id}','{named_id}') ORDER BY id COLLATE \"C\""
+    )
     expected = "\n".join(sorted([f"{public_id}|1", f"{named_id}|1"]))
     check("each download counted once", counts == expected, counts)
 
-    code, _, err = desk_cmd("share", "revoke", public_id)
+    # IDs are base64url, so one can start with "-".
+    code, _, err = desk_cmd("share", "revoke", "--", public_id)
     check("desk share revoke", code == 0, err)
     revoked = browser([{"name": "revoked", "url": local(public), "waitText": "stopped sharing"}])["revoked"]
     check("page: a revoked link says so", not revoked.get("error"), revoked["text"])
@@ -307,23 +318,11 @@ def public_id_of(link: str) -> str:
     return base64.urlsafe_b64encode(raw[:16]).rstrip(b"=").decode()
 
 
-def zip_matches(path: str, content: dict[str, bytes]) -> bool:
-    try:
-        with zipfile.ZipFile(path) as z:
-            if z.testzip() is not None:
-                return False
-            got = {i.filename: z.read(i) for i in z.infolist() if not i.is_dir()}
-    except (OSError, zipfile.BadZipFile):
-        return False
-    want = {rel.removeprefix("Documents/"): data for rel, data in content.items() if "/photos/" in rel}
-    return got == want
-
-
 def main():
     for tool in ("go", "node", "openssl"):
         if subprocess.run(["which", tool], capture_output=True).returncode:
             sys.exit(f"{tool} not found")
-    for path, what in [(DESKCONN, "DESKCONN_DIR"), (os.path.join(SHARE_WEB, "node_modules"), "SHARE_WEB_DIR")]:
+    for path, what in [(DESKCONN, "DESKCONN_DIR"), (os.path.join(WEB_APP, "node_modules"), "WEB_APP_DIR")]:
         if not os.path.exists(path):
             sys.exit(f"{path} not found: set {what}")
 

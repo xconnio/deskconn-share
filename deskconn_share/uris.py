@@ -1,6 +1,6 @@
 ERROR_USER_NOT_FOUND = "io.xconn.error.user_not_found"
 ERROR_USER_NOT_VERIFIED = "io.xconn.error.user_not_verified"
-ERROR_NOT_AUTHORIZED = "io.xconn.error.user_not_authorized"
+ERROR_USER_NOT_AUTHORIZED = "io.xconn.error.user_not_authorized"
 ERROR_DESKTOP_NOT_FOUND = "io.xconn.error.desktop_not_found"
 ERROR_AUTHENTICATION_FAILED = "wamp.error.authentication_failed"
 ERROR_INVALID_ARGUMENT = "wamp.error.invalid_argument"

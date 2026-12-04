@@ -8,7 +8,7 @@ dependencies = [
     "asyncpg",
     "python-dotenv",
     "pydantic[email]",
-    "xconn[framework]==0.6.0",
+    "xconn[framework]==0.7.0",
 ]
 readme = "README.md"
 

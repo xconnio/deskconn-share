@@ -1,6 +1,6 @@
 # Deskconn Share: Protocol
 
-What the share service, the desk daemon and CLI, the router config and `deskconn-share-web`
+What the share service, the desk daemon and CLI, the router config and the share site (`deskconn-web`'s `share/`)
 agree on. See [PLAN.md](PLAN.md) for why.
 
 ## Two kinds of share
@@ -87,24 +87,29 @@ Errors are WAMP errors; `io.xconn.error.*` URIs are in `deskconn_share/uris.py`.
 
 | Procedure | Caller | Arguments | Result |
 |---|---|---|---|
-| `com.deskconn.share.create` | `user:cryptosign`, the machine's owner or an admin | `id, desktop_authid, kind, name`; kwargs `size, recipients, auth_token_hash, not_before, not_after, max_downloads` | the share (owner's view) |
+| `com.deskconn.share.create` | `user:cryptosign`, the machine's owner or an admin | `id, desktop_authid, content_type, name`; kwargs `size, recipients, auth_token_hash, not_before, not_after, max_downloads` | the share (owner's view) |
 | `com.deskconn.share.list` | `user:cryptosign` | | the caller's shares, newest first, one per argument |
 | `com.deskconn.share.received` | `user:cryptosign` | | shares naming the caller, not revoked, one per argument |
-| `com.deskconn.share.revoke` | `user:cryptosign`, the share's owner | `share_id` | publishes the revoke topic |
+| `com.deskconn.share.revoke` | `user:cryptosign`, the share's owner | `share_id` | publishes the revoke topic; the revoke stands even if that fails (syncs catch up) |
 | `com.deskconn.share.info` | `share:guest` (its own share), owner, named recipient | `share_id` | recipient's view, below |
-| `com.deskconn.share.verify` | `xconnio:deskconn:router` | `authid, ticket, realm` | `{authid, authrole: "share:guest"}` |
-| `com.deskconn.share.authorize` | the share's machine | `share_id, recipient` | `{recipient_keys}`; counts one download, or raises why it can't start |
-| `com.deskconn.share.release` | the share's machine | `share_id` | gives back the download |
-| `com.deskconn.share.sync` | a machine | | ids of its shares that are available or not yet available |
+| `com.deskconn.share.verify` | `xconnio:deskconn:router` | `authid, ticket, realm` | `{authid, authrole: "share:guest"}`; on the machine's realm only while the share isn't revoked and its owner may still share |
+| `com.deskconn.share.authorize` | the share's machine | `share_id, recipient` | `{recipient_keys, download, limited}`; counts one download (`download`: its number, never handed out again; `limited`: the share has a download limit), or raises why it can't start |
+| `com.deskconn.share.release` | the share's machine | `share_id`; kwarg `download` | gives back the download, only while `download` is the latest number; a release moves the number on, so a retried release gives back nothing, never a later download |
+| `com.deskconn.share.sync` | a machine | | ids of its shares that are neither revoked nor expired (used-up ones stay: a download may be released) |
 
 `share.create`:
-- `kind`: `file`, `folder` or `secret`.
+- `content_type`: `file`, `folder` or `secret`.
 - Exactly one of `recipients` (up to 50 user emails: a share for named users) or
   `auth_token_hash` (a public share).
-- Times are ISO 8601 with a timezone. `not_after` defaults to 7 days after `not_before`, or after now.
-- `max_downloads`: omitted means unlimited, except for secrets, where it means 1.
+- Recipients are matched by exact email: accounts' emails may differ only in case. An email
+  typed in another case is stored as the account's when exactly one account matches it.
+- Times are ISO 8601 with a timezone. `not_before` and `not_after` must be within a year from
+  now; `not_after` defaults to 7 days after `not_before`, or after now (cut to that year).
+- Recipients are bare addresses (`bob@example.com`, no display name or spaces), kept as typed.
+- `max_downloads`: omitted means unlimited, except for secrets, where it means 1. A secret has no
+  `size`: its length would give it away.
 - Only the machine's owner and admins may share; members get `user_not_authorized`.
-- A user may have at most 1000 shares that are neither expired nor revoked (`share_limit`).
+- A user may have at most 1000 shares that are neither expired, revoked nor used up (`share_limit`).
 
 Status (`status` in views; `share.authorize` raises the matching error):
 
@@ -116,12 +121,12 @@ Status (`status` in views; `share.authorize` raises the matching error):
 | `exhausted` | `share_exhausted` | `downloads` reached `max_downloads` |
 | `revoked` | `share_revoked` | revoked, or the owner is no longer the machine's owner or an admin |
 
-Recipient's view (`share.info`): `id, status, kind, name, size, sender_name, sender_email,
+Recipient's view (`share.info`): `id, status, content_type, name, size, sender_name, sender_email,
 realm, machine_public_key, online, link, not_before, not_after, max_downloads, downloads`.
 `online` is whether the machine's daemon is connected to the router (`null` if unknown; `share.received`
 always gives `null`). `link` is set for named recipients only.
 
-Expired and revoked shares are deleted 90 days later.
+Expired and revoked shares are deleted 90 days later, when their owner next creates a share.
 
 **Revoke topic:** `com.deskconn.desktop.<machine authid>.share.revoke`, argument `share_id`.
 
@@ -132,23 +137,26 @@ the key vectors, tested), `internal/userd/share.go`, `internal/deskconn/share.go
 `desk share` in `cmd/deskconn/share.go`.
 
 **Shares survive restarts.** The daemon keeps its shares in `~/.deskconn/shares.json` (mode
-0600, written atomically): share id, kind, resolved path or secret, and for public shares
+0600, written atomically): share id, content type, resolved path or secret, and for public shares
 `auth_token_hash` and `content_key`. It follows the share service on its cloud session: on
 connecting it calls `share.sync` and drops shares not in the answer, except ones added in the
 last 5 minutes (their `share.create` may not have happened yet); it drops a share at once when
-its revoke event arrives.
+its revoke event arrives, closing its open streams so a download under way stops.
 
 **Making a share** (CLI, web app): call `com.deskconn.admin.share.add` on the machine (owners
 and admins only; an encrypted call, as file operations are) with
-`{id, kind?, path | secret, auth_token_hash?, content_key?}`. Without a kind, a path is shared
-as a file or folder, whichever it is. The machine answers `{kind, name, size}`. Then call
-`share.create` on the service; if that fails, `com.deskconn.admin.share.remove(id)`.
+`{id, content_type?, path | secret, auth_token_hash?, content_key?, not_after?}`; the machine
+forgets the share at `not_after`, secret and all, without waiting for a sync. Without a content type, a path is shared
+as a file or folder, whichever it is. The machine answers `{content_type, name, size}`. Then call
+`share.create` on the service; if the service refuses it, `com.deskconn.admin.share.remove(id)` (only who added a share may remove it). After
+no answer (a timeout, a dropped connection) the share is left: the service may have it, and the
+machine's next sync drops it if not. Links go to the `share_url` in `share.create`'s answer.
 
 **What may be shared.** The daemon resolves the path, symlinks too, and refuses it unless it
-is inside the user's home directory and outside `~/.deskconn`, `~/.ssh` and `~/.gnupg`. It
+is inside the user's home directory (not the home directory itself) and outside the places keys, tokens and passwords are usually kept: `~/.deskconn`, `~/.ssh`, `~/.gnupg`, `~/.password-store`, keyrings, cloud and cluster credentials (`~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config/gcloud`), git and package registry tokens (`~/.netrc`, `~/.git-credentials`, `~/.config/gh`, `~/.npmrc`, `~/.pypirc`, `~/.cargo/credentials*`), coding tools (`~/.claude`, `~/.codex`) and browser profiles (the full list is `deniedPaths` in deskconn's `internal/share/path.go`). It
 checks again when serving: a path that no longer resolves to the same place is refused.
-Folder listings leave out symlinks, special files and denied paths, and reads only open paths
-inside the folder with no symlink on the way.
+A shared folder is all that's reachable: lists and reads only open paths inside it with no
+symlink on the way, and listings leave out symlinks, special files and denied paths.
 
 **`com.deskconn.share.open`** (machine realm, `share:guest`) returns a byte stream, as the file
 streams do (4-byte big-endian length, then the frame):
@@ -160,18 +168,43 @@ streams do (4-byte big-endian length, then the frame):
 3. Daemon → plaintext JSON `{public_key, signature?}`, or `{error, message}` with a WAMP error
    URI (`share_not_found`, `share_expired`, `share_exhausted`, `not_authorized`, …).
 4. Everything after is encrypted with the stream keys, as file streams are. Daemon →
-   `{kind, name, size, entries?, secret?}`: `entries` lists a folder as file transfers do
-   (`rel_path` from the folder's parent); `secret` is a secret share's secret, and the stream
-   ends there.
+   `{content_type, name, size, secret?}`: `secret` is a secret share's secret, and the stream
+   ends there. A folder isn't listed here: it's browsed.
 5. Files and folders: the downloader sends `{op: "read", rel_path, offset, length}` (rel_path
    ignored for a file), answered `{ok}` or `{ok: false, error}` and then the bytes, as file
-   reads are, as many times as it likes. Folders are zipped by the downloader as it saves them.
+   reads are, as many times as it likes. Audio and video previews read the ranges the player
+   asks for, so they start at once and seek.
+6. Folders only: `{op: "list", rel_path}` lists that one folder, not recursive. It's answered
+   `{ok}` (or `{ok: false, error}`), then streamed as the machine reads the folder: batches
+   `{entries: [{rel_path, size, mode, is_dir}, …]}` of up to 256, then `{done: true}`, or
+   `{done: true, error}` if reading failed partway. A folder of any size is listed without being
+   held whole, by either end.
+7. `{op: "thumbnails", paths: [rel_path, …]}` (at most 100): `{ok}`, then
+   `{rel_path, thumbnail}` (a base64 JPEG, at most 480 px) for each image, video and PDF among
+   them as the machine makes it, then `{done: true}`. Others, and paths it refuses, are left out.
+   They're made once and kept in the machine's thumbnail cache, the Files app's. Files and
+   folders alike; a file share's path is its name. A share with a download limit has none
+   (`{ok: false, error}`): they'd show its files for free, any number of times.
+
+Paths start with the shared folder's name (`photos`, `photos/trip/b.jpg`), as file transfers name
+them. The machine closes a stream idle for 30 seconds, so the downloader opens one per listing,
+thumbnails request or file (or range); they're all one download (below). Folders are browsed live,
+as the Files app browses a machine, and each file saved as it streams: nothing is zipped.
 
 **One download = one downloader session.** The first `share.open` of a WAMP session is counted;
-further streams of that session (a video player seeking opens one each time) are the same
-download, for up to 4 hours. A download that sent nothing (no bytes, no secret) is given back
-with `share.release` when its streams end; one that sent anything stays counted, or stopping
-just short of the end could download a share any number of times.
+further streams of that session (a video player seeking opens one each time, a folder's browser
+one per listing and file) are the same download, for up to 4 hours. Listing a folder and getting
+thumbnails (part of browsing) don't use the download up; reading any file's bytes does, and
+the session may then preview and save as many of the folder's files as it likes for those 4
+hours. The 4 hours bound starting a request, not finishing one: a read under way runs on while
+the downloader keeps taking bytes. A download that sent nothing (no bytes, no secret) is given back with
+`share.release` when its session leaves or its 4 hours are up, not as each stream ends (the
+session's next request would be refused as used up before the give-back landed); if the service
+can't be reached then, when the machine is next connected. One that sent anything stays counted,
+or stopping just short of the end could download a share any number of times.
+
+A read's `{ok}` carries the file's `size` now: an empty read (length 0) asks a folder entry's
+size before saving it, since the listing may be out of date.
 
 ## Router (`deskconn/deploy/cloud-router/router.yaml`)
 
@@ -215,7 +248,6 @@ realm_source:
       - name: 'share:guest'
         permissions:
           - {uri: 'com.deskconn.share.open', match: exact, allow_call: true}
-          # plus the io.xconn.peer.* entries user:member has, for the direct path
     control_machine_role:
       permissions:
         # ...existing...
@@ -235,10 +267,12 @@ authenticators:
 ## Account service
 
 Done on branch `share-recipients`:
-- **Owns the `deskconn.shares` table**: its model and Alembic migration (`add shares`). This
+- **Owns the `share.shares` table**: its model and Alembic migration (`add shares`). This
   service has no migrations; `sql/setup.sql` gives its database user read access to the account
-  tables it needs and read/write access to `deskconn.shares`.
-- Deleting an account takes its email off every share, and deletes shares that were only for
-  it, so a new account made later with that email can't open them.
+  tables it needs and read/write access to `share.shares`.
+- Deleting an account takes its email off every share, and revokes shares that were only for
+  it, so a new account made later with that email can't open them. Those, and the account's own
+  shares, are announced on their machines' revoke topics, which the account service may publish.
 - `cryptosign.verify`, on a machine realm: a verified user without access to the machine who is
-  named on a live share on it gets `share:guest`.
+  named on a share on it that can be downloaded now (started; not revoked, expired or used up)
+  gets `share:guest`.

@@ -1,5 +1,4 @@
-import asyncio
-import inspect
+import typing
 import uuid
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -12,16 +11,38 @@ from xconn.exception import ApplicationError
 from xconn.requests import RegisterRequest
 from xconn.types import Invocation
 
-from deskconn_share import api, helpers, models, uris
+from deskconn_share import helpers, models, uris
+from deskconn_share.api import share as api
 from main import app
 
 NOW = helpers.utcnow()
 SHARE_ID = "AAAAAAAAAAAAAAAAAAAAAA"
 TICKET = "ticket-from-the-link"
 MACHINE = "machine-1"
-MACHINE_ROLE = helpers.ROLE_DESKTOP_PREFIX + MACHINE
+MACHINE_ROLE = helpers.ROLE_DESKTOP.format(authid=MACHINE)
 AS_MACHINE = {"caller_authid": MACHINE, "caller_authrole": MACHINE_ROLE}
 AS_ROUTER = {"caller_authrole": helpers.ROLE_ROUTER}
+
+
+class Sent:
+    """A request as xconn's builders make them: awaiting it sends it."""
+
+    def __init__(self, result=None, error=None):
+        self.result, self.error, self.sent = result, error, 0
+
+    def __await__(self):
+        return self.send().__await__()
+
+    async def send(self):
+        self.sent += 1
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def db_depends(handler):
+    """The Depends a handler declares for its `db` parameter."""
+    return typing.get_type_hints(handler, include_extras=True)["db"].__metadata__[0]
 
 
 class RegistrationSession:
@@ -40,7 +61,7 @@ def make_share(**overrides):
     desktop = SimpleNamespace(id=uuid.uuid4(), authid=MACHINE, name="laptop", realm="realm-1", public_key="ab" * 32)
     share = SimpleNamespace(
         id=SHARE_ID,
-        kind=models.ShareKind.file,
+        content_type=models.ContentType.file,
         name="report.pdf",
         size=10,
         auth_token_hash=helpers.hash_ticket(TICKET),
@@ -49,12 +70,14 @@ def make_share(**overrides):
         not_after=NOW + timedelta(days=1),
         max_downloads=None,
         downloads=0,
+        download_serial=0,
         revoked_at=None,
         created_at=NOW,
         owner=owner,
         owner_id=owner.id,
         desktop=desktop,
         desktop_id=desktop.id,
+        owner_can_share=True,
     )
     for key, value in overrides.items():
         setattr(share, key, value)
@@ -69,22 +92,22 @@ def db():
 
 
 @pytest.fixture
-def can_share(monkeypatch):
-    can_share = AsyncMock(return_value=True)
-    monkeypatch.setattr(api.backend, "can_share", can_share)
-    return can_share
+def is_desktop_owner_or_admin(monkeypatch):
+    is_desktop_owner_or_admin = AsyncMock(return_value=True)
+    monkeypatch.setattr(api.desktop_backend, "is_desktop_owner_or_admin", is_desktop_owner_or_admin)
+    return is_desktop_owner_or_admin
 
 
 @pytest.fixture
 def router_session(monkeypatch):
     session = MagicMock()
-    session.call.return_value.args.return_value.execute = AsyncMock(return_value=SimpleNamespace(args=[1]))
+    session.call.return_value.args.return_value = Sent(SimpleNamespace(args=[1]))
     monkeypatch.setattr(api.component, "_session", session)
     return session
 
 
 @pytest.fixture
-def call(monkeypatch, db, can_share, router_session):
+def call(monkeypatch, db, is_desktop_owner_or_admin, router_session):
     """Registers a procedure as the router would, with the database dependency replaced by db."""
 
     async def call(uri, args, details, kwargs=None):
@@ -94,7 +117,7 @@ def call(monkeypatch, db, can_share, router_session):
         async def dependency():
             yield db
 
-        monkeypatch.setattr(inspect.signature(handler).parameters["db"].default, "dependency", dependency)
+        monkeypatch.setattr(db_depends(handler), "dependency", dependency)
         session = RegistrationSession()
         await register_async(session, uri, handler)
         return await session.handlers[uri](Invocation(args, kwargs or {}, details))
@@ -104,7 +127,7 @@ def call(monkeypatch, db, can_share, router_session):
 
 def use_share(monkeypatch, share):
     get_share = AsyncMock(return_value=share)
-    monkeypatch.setattr(api.backend, "get_share", get_share)
+    monkeypatch.setattr(api.share_backend, "get_share", get_share)
     return get_share
 
 
@@ -160,12 +183,17 @@ async def test_verify_ticket(monkeypatch, call):
     await call(verify, [SHARE_ID, TICKET, "com.deskconn"], AS_ROUTER)
     await raises(uris.ERROR_AUTHENTICATION_FAILED, call(verify, [SHARE_ID, TICKET, "realm-1"], AS_ROUTER))
 
+    # An owner who lost admin can't share the machine: the link no longer logs in to it.
+    use_share(monkeypatch, make_share(owner_can_share=False))
+    await call(verify, [SHARE_ID, TICKET, "com.deskconn"], AS_ROUTER)
+    await raises(uris.ERROR_AUTHENTICATION_FAILED, call(verify, [SHARE_ID, TICKET, "realm-1"], AS_ROUTER))
+
     use_share(monkeypatch, None)
     await raises(uris.ERROR_AUTHENTICATION_FAILED, call(verify, [SHARE_ID, TICKET, "com.deskconn"], AS_ROUTER))
 
 
 @pytest.mark.asyncio
-async def test_authorize_counts_downloads(monkeypatch, call, db, can_share):
+async def test_authorize_counts_downloads(monkeypatch, call, db):
     share = make_share(max_downloads=1)
     get_share = use_share(monkeypatch, share)
     authorize = "com.deskconn.share.authorize"
@@ -173,35 +201,44 @@ async def test_authorize_counts_downloads(monkeypatch, call, db, can_share):
     for details in (
         {"caller_authid": "owner@example.com", "caller_authrole": "user:cryptosign"},
         # A machine role that isn't the caller's own.
-        {"caller_authid": MACHINE, "caller_authrole": helpers.ROLE_DESKTOP_PREFIX + "machine-2"},
+        {"caller_authid": MACHINE, "caller_authrole": helpers.ROLE_DESKTOP.format(authid="machine-2")},
     ):
-        await raises(uris.ERROR_NOT_AUTHORIZED, call(authorize, [SHARE_ID, SHARE_ID], details))
+        await raises(uris.ERROR_USER_NOT_AUTHORIZED, call(authorize, [SHARE_ID, SHARE_ID], details))
     get_share.assert_not_awaited()
 
     # Another machine can't authorize this machine's share.
-    other = {"caller_authid": "machine-2", "caller_authrole": helpers.ROLE_DESKTOP_PREFIX + "machine-2"}
+    other = {"caller_authid": "machine-2", "caller_authrole": helpers.ROLE_DESKTOP.format(authid="machine-2")}
     await raises(uris.ERROR_SHARE_NOT_FOUND, call(authorize, [SHARE_ID, SHARE_ID], other))
 
     # Anonymous shares: the downloader is the ticket login, whose authid is the share id.
-    await raises(uris.ERROR_NOT_AUTHORIZED, call(authorize, [SHARE_ID, "someone@example.com"], AS_MACHINE))
+    await raises(uris.ERROR_USER_NOT_AUTHORIZED, call(authorize, [SHARE_ID, "someone@example.com"], AS_MACHINE))
 
     result = await call(authorize, [SHARE_ID, SHARE_ID], AS_MACHINE)
-    assert result.args == [{"recipient_keys": []}]
+    # The count, for share.release to name; limited: the machine sends no thumbnails.
+    assert result.args == [{"recipient_keys": [], "download": 1, "limited": True}]
     assert share.downloads == 1
     get_share.assert_awaited_with(db, SHARE_ID, for_update=True)
 
     await raises(uris.ERROR_SHARE_EXHAUSTED, call(authorize, [SHARE_ID, SHARE_ID], AS_MACHINE))
     assert share.downloads == 1
 
-    await call("com.deskconn.share.release", [SHARE_ID], AS_MACHINE)
+    # A release names the download it gives back: retried after one whose answer was lost, it gives
+    # back nothing, even once a later download is counted (its number is never handed out again).
+    await call("com.deskconn.share.release", [SHARE_ID], AS_MACHINE, {"download": 1})
     assert share.downloads == 0
-    await call("com.deskconn.share.release", [SHARE_ID], AS_MACHINE)
+    await call("com.deskconn.share.release", [SHARE_ID], AS_MACHINE, {"download": 1})
+    assert share.downloads == 0
+    again = await call(authorize, [SHARE_ID, SHARE_ID], AS_MACHINE)
+    assert again.args[0]["download"] == 3
+    await call("com.deskconn.share.release", [SHARE_ID], AS_MACHINE, {"download": 1})
+    assert share.downloads == 1
+    await call("com.deskconn.share.release", [SHARE_ID], AS_MACHINE, {"download": 3})
     assert share.downloads == 0
 
     # The owner is no longer the machine's owner or an admin.
-    can_share.return_value = False
+    share.owner_can_share = False
     await raises(uris.ERROR_SHARE_REVOKED, call(authorize, [SHARE_ID, SHARE_ID], AS_MACHINE))
-    can_share.return_value = True
+    share.owner_can_share = True
 
     share.not_before = NOW + timedelta(hours=1)
     await raises(uris.ERROR_SHARE_NOT_YET_AVAILABLE, call(authorize, [SHARE_ID, SHARE_ID], AS_MACHINE))
@@ -212,63 +249,73 @@ async def test_authorize_named_recipients_returns_their_keys(monkeypatch, call, 
     share = make_share(recipients=["a@example.com"])
     use_share(monkeypatch, share)
     keys = AsyncMock(return_value=["cd" * 32])
-    monkeypatch.setattr(api.backend, "get_user_public_keys", keys)
+    monkeypatch.setattr(api.user_backend, "get_user_public_keys", keys)
     authorize = "com.deskconn.share.authorize"
 
-    for recipient in (SHARE_ID, "b@example.com"):
-        await raises(uris.ERROR_NOT_AUTHORIZED, call(authorize, [SHARE_ID, recipient], AS_MACHINE))
+    # Matched exactly: another account's email may differ from it only in case.
+    for recipient in (SHARE_ID, "b@example.com", "A@example.com"):
+        await raises(uris.ERROR_USER_NOT_AUTHORIZED, call(authorize, [SHARE_ID, recipient], AS_MACHINE))
 
-    result = await call(authorize, [SHARE_ID, "A@Example.com"], AS_MACHINE)
-    assert result.args == [{"recipient_keys": ["cd" * 32]}]
+    result = await call(authorize, [SHARE_ID, "a@example.com"], AS_MACHINE)
+    assert result.args == [{"recipient_keys": ["cd" * 32], "download": 1, "limited": False}]
     assert keys.call_args.args[:2] == (db, "a@example.com")
     assert share.downloads == 1
 
 
 @pytest.mark.asyncio
-async def test_sync_lists_active_shares(monkeypatch, call):
+async def test_sync_keeps_what_may_be_downloaded_again(monkeypatch, call):
     desktop = SimpleNamespace(id=uuid.uuid4())
-    monkeypatch.setattr(api.backend, "get_desktop_by_authid", AsyncMock(return_value=desktop))
-    rows = [
-        (make_share(id="available"), True),
-        (make_share(id="later", not_before=NOW + timedelta(hours=1)), True),
-        (make_share(id="used", max_downloads=1, downloads=1), True),
-        (make_share(id="owner-lost-access"), False),
+    monkeypatch.setattr(api.desktop_backend, "get_desktop_by_authid", AsyncMock(return_value=desktop))
+    shares = [
+        make_share(id="available"),
+        make_share(id="later", not_before=NOW + timedelta(hours=1)),
+        make_share(id="used", max_downloads=1, downloads=1),
+        make_share(id="owner-lost-access", owner_can_share=False),
     ]
-    monkeypatch.setattr(api.backend, "list_machine_shares", AsyncMock(return_value=rows))
+    monkeypatch.setattr(api.share_backend, "list_machine_shares", AsyncMock(return_value=shares))
 
+    # Used up or the owner's access gone are blocked only for now: the machine keeps them.
     result = await call("com.deskconn.share.sync", [], AS_MACHINE)
-    assert result.args == [["available", "later"]]
-    await raises(uris.ERROR_NOT_AUTHORIZED, call("com.deskconn.share.sync", [], {"caller_authid": MACHINE}))
+    assert result.args == [["available", "later", "used", "owner-lost-access"]]
+    await raises(uris.ERROR_USER_NOT_AUTHORIZED, call("com.deskconn.share.sync", [], {"caller_authid": MACHINE}))
 
 
 @pytest.fixture
 def user(monkeypatch):
     user = SimpleNamespace(id=uuid.uuid4(), email="owner@example.com", name="Owner", is_verified=True)
-    monkeypatch.setattr(api.backend, "get_user_by_email", AsyncMock(return_value=user))
+    monkeypatch.setattr(api.user_backend, "get_user_by_email", AsyncMock(return_value=user))
     return user
 
 
 @pytest.fixture
 def creating(monkeypatch, user):
     desktop = SimpleNamespace(id=uuid.uuid4(), authid=MACHINE, name="laptop", realm="realm-1")
-    monkeypatch.setattr(api.backend, "get_desktop_by_authid", AsyncMock(return_value=desktop))
-    monkeypatch.setattr(api.backend, "share_exists", AsyncMock(return_value=False))
-    monkeypatch.setattr(api.backend, "count_active_shares", AsyncMock(return_value=0))
+    monkeypatch.setattr(api.desktop_backend, "get_desktop_by_authid", AsyncMock(return_value=desktop))
+    monkeypatch.setattr(api.share_backend, "share_exists", AsyncMock(return_value=False))
+    monkeypatch.setattr(api.share_backend, "lock_owner_shares", AsyncMock())
+    purge = AsyncMock()
+    monkeypatch.setattr(api.share_backend, "purge_shares", purge)
+    monkeypatch.setattr(api.share_backend, "count_active_shares", AsyncMock(return_value=0))
+    accounts = AsyncMock(side_effect=lambda db, emails: sorted(set(emails)))
+    monkeypatch.setattr(api.user_backend, "account_emails", accounts)
     created = []
 
-    async def create_share(db, share):
-        created.append(share)
+    async def create_share(db, data, user, desktop):
+        created.append(data)
         return make_share(
-            recipients=share.recipients, not_after=share.not_after, kind=share.kind, max_downloads=share.max_downloads
+            recipients=data.recipients,
+            not_after=data.not_after,
+            content_type=data.content_type,
+            max_downloads=data.max_downloads,
         )
 
-    monkeypatch.setattr(api.backend, "create_share", create_share)
-    return SimpleNamespace(created=created)
+    monkeypatch.setattr(api.share_backend, "create_share", create_share)
+    return SimpleNamespace(created=created, purge=purge)
 
 
 @pytest.mark.asyncio
-async def test_create(monkeypatch, call, user, creating, can_share):
-    details = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_USER}
+async def test_create(monkeypatch, call, user, creating, is_desktop_owner_or_admin):
+    details = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_CRYPTOSIGN_USER}
     create = "com.deskconn.share.create"
     args = [SHARE_ID, MACHINE, "file", "report.pdf"]
     ticket = {"auth_token_hash": "a" * 64}
@@ -279,36 +326,66 @@ async def test_create(monkeypatch, call, user, creating, can_share):
 
     past = (NOW - timedelta(minutes=1)).isoformat()
     await raises(uris.ERROR_INVALID_ARGUMENT, call(create, args, details, {**ticket, "not_after": past}))
+    centuries = (NOW + timedelta(days=366)).isoformat()
+    await raises(uris.ERROR_INVALID_ARGUMENT, call(create, args, details, {**ticket, "not_after": centuries}))
+    # A start too far off says so, not something about an end that wasn't given.
+    with pytest.raises(ApplicationError, match="not_before"):
+        await call(create, args, details, {**ticket, "not_before": centuries})
+    # Addresses only: a display name or spaces would match no account.
+    for email in ("Bob Smith <bob@x.com>", " bob@x.com", "bob@x.com "):
+        with pytest.raises(ApplicationError, match="invalid_argument"):
+            await call(create, args, details, {"recipients": [email]})
     assert not creating.created
 
-    result = await call(create, args, details, {"recipients": ["B@example.com", "a@example.com", "b@example.com"]})
+    # A start already past: the default end is a week from now, not from it.
+    await call(create, args, details, {**ticket, "not_before": (NOW - timedelta(days=30)).isoformat()})
+    assert creating.created.pop().not_after > helpers.utcnow() + timedelta(days=6)
+
+    # A start late in the year: the default end is cut to a year from now.
+    late = NOW + timedelta(days=362)
+    await call(create, args, details, {**ticket, "not_before": late.isoformat()})
+    assert late < creating.created.pop().not_after <= helpers.utcnow() + helpers.MAX_TTL
+
+    result = await call(create, args, details, {"recipients": ["B@example.com", "a@example.com", "b@Example.com"]})
     share = creating.created[0]
-    assert share.recipients == ["a@example.com", "b@example.com"]
+    # Spelled as their accounts spell them (account_emails), not lowercased, domain included.
+    assert share.recipients == ["B@example.com", "a@example.com", "b@Example.com"]
     assert share.auth_token_hash is None
     assert share.not_after > NOW + timedelta(days=6)
     assert share.max_downloads is None
+    # Creating a share first deletes the owner's shares that ended over 90 days ago.
+    db, owner_id, before = creating.purge.call_args.args
+    assert owner_id == user.id
+    assert abs((helpers.utcnow() - helpers.PURGE_AFTER) - before) < timedelta(seconds=5)
     # The link has no token: it works only for those users, once logged in.
     assert result.args[0]["status"] == "available"
     assert result.args[0]["link"] == helpers.share_link(SHARE_ID)
+
+    # A folder's name is kept as the machine has it: it's how the folder is browsed.
+    await call(create, [SHARE_ID, MACHINE, "folder", " notes "], details, ticket)
+    assert creating.created[-1].name == " notes "
 
     # Public: the link carries a token only the sharer has, so there's no link to give back.
     result = await call(create, args, details, ticket)
     assert creating.created[-1].auth_token_hash == "a" * 64
     assert result.args[0]["link"] is None
+    # The sharer builds it on the share site's address, whichever deployment this is.
+    assert result.args[0]["share_url"] == helpers.SHARE_URL
 
     # Secrets are one-time unless asked otherwise.
-    await call(create, [SHARE_ID, MACHINE, "secret", "db password"], details, ticket)
+    await call(create, [SHARE_ID, MACHINE, "secret", "db password"], details, {**ticket, "size": 9})
     assert creating.created[-1].max_downloads == 1
+    assert creating.created[-1].size is None  # its length would give it away
     await call(create, [SHARE_ID, MACHINE, "secret", "db password"], details, {**ticket, "max_downloads": 3})
     assert creating.created[-1].max_downloads == 3
 
     # Members can't share the machine's files: only its owner and admins.
-    can_share.return_value = False
-    await raises(uris.ERROR_NOT_AUTHORIZED, call(create, args, details, ticket))
+    is_desktop_owner_or_admin.return_value = False
+    await raises(uris.ERROR_USER_NOT_AUTHORIZED, call(create, args, details, ticket))
 
-    can_share.return_value = True
+    is_desktop_owner_or_admin.return_value = True
     # A cap on active shares per user.
-    monkeypatch.setattr(api.backend, "count_active_shares", AsyncMock(return_value=helpers.MAX_ACTIVE_SHARES))
+    monkeypatch.setattr(api.share_backend, "count_active_shares", AsyncMock(return_value=helpers.MAX_ACTIVE_SHARES))
     count = len(creating.created)
     await raises(uris.ERROR_SHARE_LIMIT, call(create, args, details, ticket))
     assert len(creating.created) == count
@@ -333,11 +410,14 @@ async def test_info_visibility(monkeypatch, call, user, router_session):
 
     use_share(monkeypatch, make_share(recipients=["a@example.com"]))
     user.id, user.email = uuid.uuid4(), "c@example.com"
-    stranger = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_USER}
+    stranger = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_CRYPTOSIGN_USER}
     await raises(uris.ERROR_SHARE_NOT_FOUND, call(info, [SHARE_ID], stranger))
 
-    user.email = "A@example.com"
-    router_session.call.return_value.args.return_value.execute = AsyncMock(side_effect=ApplicationError("x"))
+    user.email = "A@example.com"  # another account: emails are matched exactly
+    await raises(uris.ERROR_SHARE_NOT_FOUND, call(info, [SHARE_ID], stranger))
+
+    user.email = "a@example.com"
+    router_session.call.return_value.args.return_value = Sent(error=ApplicationError("x"))
     result = await call(info, [SHARE_ID], stranger)
     assert result.args[0]["link"] == helpers.share_link(SHARE_ID)
     assert result.args[0]["online"] is None
@@ -345,14 +425,11 @@ async def test_info_visibility(monkeypatch, call, user, router_session):
 
 @pytest.mark.asyncio
 async def test_list_shows_status_and_named_links(monkeypatch, call, user):
-    details = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_USER}
+    details = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_CRYPTOSIGN_USER}
     public = make_share(id="public")
     named = make_share(id="named", recipients=["a@example.com"])
-    lost = make_share(id="lost")  # on a machine the user may no longer share
-    monkeypatch.setattr(api.backend, "list_owned_shares", AsyncMock(return_value=[public, named, lost]))
-    monkeypatch.setattr(
-        api.backend, "sharing_desktop_ids", AsyncMock(return_value={public.desktop_id, named.desktop_id})
-    )
+    lost = make_share(id="lost", owner_can_share=False)  # on a machine the user may no longer share
+    monkeypatch.setattr(api.share_backend, "list_owned_shares", AsyncMock(return_value=[public, named, lost]))
 
     result = await call("com.deskconn.share.list", [], details)
     got = {s["id"]: s for s in result.args}
@@ -365,14 +442,16 @@ async def test_list_shows_status_and_named_links(monkeypatch, call, user):
 @pytest.mark.asyncio
 async def test_received_looks_up_the_callers_email(monkeypatch, call, user):
     user.email = "A@Example.com"
-    rows = [(make_share(id="mine", recipients=["a@example.com"]), True), (make_share(id="gone"), False)]
-    received = AsyncMock(return_value=rows)
-    monkeypatch.setattr(api.backend, "list_received_shares", received)
+    shares = [make_share(id="mine", recipients=["A@Example.com"]), make_share(id="gone", owner_can_share=False)]
+    received = AsyncMock(return_value=shares)
+    monkeypatch.setattr(api.share_backend, "list_received_shares", received)
 
     result = await call(
-        "com.deskconn.share.received", [], {"caller_authid": user.email, "caller_authrole": helpers.ROLE_USER}
+        "com.deskconn.share.received",
+        [],
+        {"caller_authid": user.email, "caller_authrole": helpers.ROLE_CRYPTOSIGN_USER},
     )
-    assert received.call_args.args[1] == "a@example.com"
+    assert received.call_args.args[1] == "A@Example.com"
     assert [(s["id"], s["status"], s["online"]) for s in result.args] == [
         ("mine", "available", None),
         ("gone", "revoked", None),
@@ -382,16 +461,16 @@ async def test_received_looks_up_the_callers_email(monkeypatch, call, user):
 
 @pytest.mark.asyncio
 async def test_revoke(monkeypatch, call, db, user, router_session):
-    details = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_USER}
-    publish = router_session.publish.return_value.args.return_value.options.return_value
-    publish.execute = AsyncMock()
+    details = {"caller_authid": user.email, "caller_authrole": helpers.ROLE_CRYPTOSIGN_USER}
+    publish = Sent()
+    router_session.publish.return_value.args.return_value.options.return_value = publish
 
     # Someone else's share, or none: not found, and nothing published.
     use_share(monkeypatch, make_share())
     await raises(uris.ERROR_SHARE_NOT_FOUND, call("com.deskconn.share.revoke", [SHARE_ID], details))
     use_share(monkeypatch, None)
     await raises(uris.ERROR_SHARE_NOT_FOUND, call("com.deskconn.share.revoke", [SHARE_ID], details))
-    publish.execute.assert_not_awaited()
+    assert publish.sent == 0
 
     share = make_share(owner_id=user.id)
     get_share = use_share(monkeypatch, share)
@@ -405,36 +484,45 @@ async def test_revoke(monkeypatch, call, db, user, router_session):
     # Again: the time stays, and the machine is told again in case it missed it.
     await call("com.deskconn.share.revoke", [SHARE_ID], details)
     assert share.revoked_at == revoked_at
-    assert publish.execute.await_count == 2
+    assert publish.sent == 2
+
+    # A machine that couldn't be told: the revoke is saved all the same, and syncs drop it.
+    publish.error = ApplicationError("wamp.error.no_such_subscription")
+    await call("com.deskconn.share.revoke", [SHARE_ID], details)
 
 
 @pytest.mark.asyncio
-async def test_purge_runs_once_and_survives_failures(monkeypatch):
-    @asynccontextmanager
-    async def session():
-        yield "db"
+async def test_account_emails_spells_recipients_as_their_accounts():
+    from deskconn_share.database.backend import user as user_backend
 
-    purge = AsyncMock(side_effect=[RuntimeError("database down"), None])
-    sleeps = []
+    accounts = ["Bob@x.com", "A@example.com", "a@example.com"]
+    db = MagicMock(execute=AsyncMock(return_value=MagicMock(scalars=lambda: MagicMock(all=lambda: accounts))))
+    got = await user_backend.account_emails(db, ["bob@X.com", "A@EXAMPLE.com", "a@example.com", "new@x.com"])
+    # One account it can be: that one. Two, and none exact: as typed, which neither can open.
+    assert got == ["A@EXAMPLE.com", "Bob@x.com", "a@example.com", "new@x.com"]
 
-    async def sleep(seconds):
-        sleeps.append(seconds)
-        if len(sleeps) == 2:
-            raise asyncio.CancelledError
 
-    monkeypatch.setattr(api, "AsyncSessionLocal", session)
-    monkeypatch.setattr(api.backend, "purge_shares", purge)
-    monkeypatch.setattr(api.asyncio, "sleep", sleep)
-    monkeypatch.setattr(api, "_purging", False)
+@pytest.mark.asyncio
+async def test_create_share_with_an_id_taken_meanwhile_says_so():
+    from sqlalchemy.exc import IntegrityError
 
-    with pytest.raises(asyncio.CancelledError):
-        await api.purge_forever()
-    # It kept going after the failure, deleting what expired or was revoked over 90 days ago.
-    assert purge.await_count == 2
-    assert sleeps == [helpers.PURGE_EVERY.total_seconds()] * 2
-    before = purge.call_args.args[1]
-    assert abs((helpers.utcnow() - helpers.PURGE_AFTER) - before) < timedelta(seconds=5)
+    from deskconn_share import schemas
+    from deskconn_share.database.backend import share as share_backend
 
-    # The startup handler runs again on reconnects: no second loop.
-    await api.purge_forever()
-    assert purge.await_count == 2
+    violation = IntegrityError("insert", {}, Exception("duplicate key"))
+    db = MagicMock(commit=AsyncMock(side_effect=violation))
+    db.rollback = AsyncMock()
+    # The id taken: share_exists finds it.
+    db.execute = AsyncMock(return_value=MagicMock(scalar=lambda: True))
+    data = schemas.ShareCreate(
+        id=SHARE_ID, desktop_authid=MACHINE, content_type="file", name="a", auth_token_hash="a" * 64, not_after=NOW
+    )
+    with pytest.raises(ApplicationError) as raised:
+        await share_backend.create_share(db, data, SimpleNamespace(id=uuid.uuid4()), SimpleNamespace(id=uuid.uuid4()))
+    assert raised.value.message == uris.ERROR_SHARE_EXISTS
+    db.rollback.assert_awaited()
+
+    # Some other violation: raised as it is, not passed off as share_exists.
+    db.execute = AsyncMock(return_value=MagicMock(scalar=lambda: False))
+    with pytest.raises(IntegrityError):
+        await share_backend.create_share(db, data, SimpleNamespace(id=uuid.uuid4()), SimpleNamespace(id=uuid.uuid4()))
