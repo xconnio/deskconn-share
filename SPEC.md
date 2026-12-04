@@ -48,8 +48,9 @@ ends sign their ephemeral X25519 key with their Deskconn CryptoSign (Ed25519) ke
 2. In `share.open`'s first message it sends its ephemeral `public_key`, the `client_key` it is
    logged in with (hex), and
    `client_signature = Ed25519(login key, "deskconn-share-client" || share_id || public_key)`.
-3. The daemon gets the recipient's registered keys from `share.authorize`
-   (`recipient_keys`), checks that `client_key` is one of them, and verifies the signature.
+3. The daemon verifies the signature, then passes `client_key` to `share.authorize`, which
+   refuses it, without counting the download, unless it's one of the recipient's registered keys,
+   and returns them (`recipient_keys`); the daemon checks again that `client_key` is one of them.
 4. The daemon answers with its `public_key` and
    `signature = Ed25519(machine key, "deskconn-share-server" || share_id || client public_key || server public_key)`.
 5. The recipient verifies it with `machine_public_key`.
@@ -79,7 +80,13 @@ Pinned in `tests/test_keys.py`; the Go daemon and the WASM engine must match the
 | Public link holder | ticket: `authid = share_id` → `share:guest`, may call `share.info` only; works for a revoked share, so the page can say so | ticket → `share:guest`, not for a revoked share | `share_id` |
 | Named user | their login → `user:cryptosign` | their login → `share:guest` (account service) | their email |
 
-`share:guest` on a machine realm may only call `share.open`.
+Downloads are direct: the share site joins the machine's realm through the router only to set up a
+WebRTC connection to the machine (`com.deskconn.webrtc.offer` and its candidate topics), logs in to
+the machine over it the same way (the daemon checks a ticket against the share it serves; a key it
+doesn't know gets `share:guest` while it serves a named share, and `share.open` checks it is a
+recipient's), and calls `share.open` there. So `share:guest` on a machine realm, through the router,
+may only signal; on the machine it may only call `share.open`. No relay: a recipient whose network
+blocks direct connections can't download (`no_direct_connection`).
 
 ### Signing in to the share site
 
@@ -111,7 +118,7 @@ Errors are WAMP errors; `io.xconn.error.*` URIs are in `deskconn_share/uris.py`.
 | `com.deskconn.share.revoke` | `user:cryptosign`, the share's owner | `share_id` | publishes the revoke topic; the revoke stands even if that fails (syncs catch up) |
 | `com.deskconn.share.info` | `share:guest` (its own share), owner, named recipient | `share_id` | recipient's view, below |
 | `com.deskconn.share.verify` | `xconnio:deskconn:router` | `authid, ticket, realm` | `{authid, authrole: "share:guest"}`; on the machine's realm only while the share isn't revoked and its owner may still share |
-| `com.deskconn.share.authorize` | the share's machine | `share_id, recipient` | `{recipient_keys, download, limited}`; counts one download (`download`: its number, never handed out again; `limited`: the share has a download limit), or raises why it can't start |
+| `com.deskconn.share.authorize` | the share's machine | `share_id, recipient`, kwarg `client_key` | `{recipient_keys, download, limited}`; counts one download (for a named share, only if `client_key`, the key the downloader signed with, is one of `recipient`'s: over a direct connection the authid is only claimed) (`download`: its number, never handed out again; `limited`: the share has a download limit), or raises why it can't start |
 | `com.deskconn.share.release` | the share's machine | `share_id`; kwarg `download` | gives back the download, only while `download` is the latest number; a release moves the number on, so a retried release gives back nothing, never a later download |
 | `com.deskconn.share.signin.authorize` | `user:cryptosign`, verified | `challenge` | `{code}`, for the share site to redeem within two minutes |
 | `com.deskconn.share.signin.redeem` | `xconnio:deskconn:app:cli` (anonymous) | `code, verifier, public_key` | `{authid, expires_at}`: the key is now the user's login; raises `share_sign_in_invalid` |
@@ -273,7 +280,9 @@ realm_source:
     realm_roles:
       - name: 'share:guest'
         permissions:
-          - {uri: 'com.deskconn.share.open', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.webrtc.offer', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.webrtc.answerer.on_candidate', match: exact, allow_publish: true}
+          - {uri: 'com.deskconn.webrtc.offerer.on_candidate', match: exact, allow_subscribe: true}
     control_machine_role:
       permissions:
         # ...existing...

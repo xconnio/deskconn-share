@@ -254,8 +254,9 @@ def scenario(tmp: str, start, desk: str):
                 "name": "named",
                 "url": local(named),
                 "login": login_of("recipient"),
-                # Browsed live: into the folder's trip/, then one of its files.
-                "click": ["trip", "b.txt"],
+                # Browsed live: into the folder's trip/, then one of its files, which shows as text
+                # first, with a Download button.
+                "click": ["trip", "b.txt", "Download"],
                 "saveAs": os.path.join(downloads, "b.txt"),
             },
             {"name": "named, signed out", "url": local(named), "waitText": "Sign in to open this share"},
