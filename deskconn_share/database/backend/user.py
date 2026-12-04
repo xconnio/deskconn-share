@@ -1,4 +1,5 @@
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import func, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,13 @@ async def account_emails(db: AsyncSession, emails: list[str]) -> list[str]:
 
 async def get_user_by_email(db: AsyncSession, email: str) -> models.User | None:
     stmt = select(models.User).where(models.User.email == email)
+    result = await db.execute(stmt)
+
+    return result.scalar_one_or_none()
+
+
+async def get_user_by_id(db: AsyncSession, user_id: UUID) -> models.User | None:
+    stmt = select(models.User).where(models.User.id == user_id)
     result = await db.execute(stmt)
 
     return result.scalar_one_or_none()

@@ -117,3 +117,18 @@ class Share(Base):
 
     owner = relationship(User)
     desktop = relationship(Desktop)
+
+
+class SignIn(Base):
+    """share.sign_ins, owned by deskconn-account-service: the share site signing in through the
+    web app (api/sign_in.py). A one-time code, until it's redeemed or expires."""
+
+    __tablename__ = "sign_ins"
+    __table_args__ = {"schema": SHARE_SCHEMA}
+
+    code_hash = mapped_column(Text, primary_key=True)
+    challenge = mapped_column(Text, nullable=False)
+    expires_at = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    user_id = mapped_column(
+        UUID(as_uuid=True), ForeignKey(f"{ACCOUNT_SCHEMA}.users.id", ondelete="CASCADE"), nullable=False
+    )

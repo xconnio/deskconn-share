@@ -16,3 +16,5 @@ SELECT format(
 ) \gexec
 -- Write: the shares themselves.
 SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON share.shares TO %I', :'share_db_user') \gexec
+-- The share site's sign-in codes.
+SELECT format('GRANT SELECT, INSERT, DELETE ON share.sign_ins TO %I', :'share_db_user') \gexec

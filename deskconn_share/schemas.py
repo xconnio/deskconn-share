@@ -21,6 +21,8 @@ DateTimeStr = Annotated[AwareDatetime, PlainSerializer(lambda v: v.isoformat(), 
 # 16 random bytes, base64url without padding.
 ShareId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{22}$")]
 Sha256Hex = Annotated[str, StringConstraints(to_lower=True, pattern=r"^[0-9a-f]{64}$")]
+# base64url(sha256(verifier)), unpadded: a PKCE challenge.
+Challenge = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
 
 
 def bare_email(value: str) -> str:
@@ -124,3 +126,30 @@ class ShareAuthorized(BaseModel):
     download: int
     # A download limit: no thumbnails, which would show a one-time image for free.
     limited: bool
+
+
+class SignInAuthorize(BaseModel):
+    challenge: Challenge
+
+
+class SignInCode(BaseModel):
+    """share.signin.authorize's answer: the code the web app sends back to the share site."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    code: str
+
+
+class SignInRedeem(BaseModel):
+    code: str
+    verifier: Annotated[str, StringConstraints(min_length=43, max_length=128)]
+    public_key: Annotated[str, StringConstraints(to_lower=True, pattern=r"^[0-9a-f]{64}$")]
+
+
+class SignInRedeemed(BaseModel):
+    """share.signin.redeem's answer: the share site's key is now the user's login, until expires_at."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    authid: str
+    expires_at: str
