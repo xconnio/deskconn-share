@@ -1,4 +1,4 @@
-.PHONY: install_uv setup format lint test e2e e2e-stack clean run db-setup build-docker run-docker
+.PHONY: install_uv setup format lint test e2e e2e-stack clean run db-setup build-docker push-docker run-docker
 
 IMAGE := xconnio/deskconn-share
 VERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
@@ -53,6 +53,10 @@ DOCKER_BUILD := docker buildx build -t $(IMAGE):$(VERSION) -t $(IMAGE):latest
 
 build-docker:
 	$(DOCKER_BUILD) --platform linux/amd64,linux/arm64 .
+
+push-docker:
+	@[ "$$CI" = true ] || { echo "push-docker only runs in CI"; exit 1; }
+	$(DOCKER_BUILD) --platform linux/amd64,linux/arm64 --push .
 
 run-docker:
 	docker compose up deskconn-share
