@@ -78,7 +78,7 @@ Pinned in `tests/test_keys.py`; the Go daemon and the WASM engine must match the
 | Who | `com.deskconn` | The machine's realm | Daemon's `recipient` |
 |---|---|---|---|
 | Public link holder | ticket: `authid = share_id` → `share:guest`, may call `share.info` only; works for a revoked share, so the page can say so | ticket → `share:guest`, not for a revoked share | `share_id` |
-| Named user | their login → `user:cryptosign` | their login → `share:guest` (account service) | their email |
+| Named user | their login → `user:cryptosign`; the share site's key → `user:share`, may call `share.received`, `share.info` and `account.principal.delete` (its own key) only | their login, or the share site's key → `share:guest` (account service) | their email |
 
 Downloads are direct: the share site joins the machine's realm through the router only to set up a
 WebRTC connection to the machine (`com.deskconn.webrtc.offer` and its candidate topics), logs in to
@@ -100,8 +100,11 @@ as OAuth's authorization code with PKCE:
    address, never to one from the link, and in the fragment, which no server sees.
 3. The share site checks `state` is its tab's and calls `share.signin.redeem(code, verifier,
    public_key)` (anonymous, as `deskconn-cli`). The share service checks the verifier and has the
-   account service register the key as the user's login (`account.share.principal.add`, which
-   only the share service may call).
+   account service register the key as the user's share site key (`account.share.principal.add`,
+   which only the share service may call). It isn't a full login: the account service marks it
+   (`principals.share`), keeps it from the user's machines, and logs it in as `user:share` on
+   `com.deskconn` and at most `share:guest` on a machine's realm, so a script on the share site,
+   which shows content anyone sent, can't act for the account or on its machines.
 
 The key never travels in a link, and a code is used once (a wrong verifier uses it up too) within
 two minutes, so a link someone else made, or a code sent to another browser, signs nobody in.
@@ -114,14 +117,14 @@ Errors are WAMP errors; `io.xconn.error.*` URIs are in `deskconn_share/uris.py`.
 |---|---|---|---|
 | `com.deskconn.share.create` | `user:cryptosign`, the machine's owner or an admin | `id, desktop_authid, content_type, name`; kwargs `size, recipients, auth_token_hash, not_before, not_after, max_downloads` | the share (owner's view) |
 | `com.deskconn.share.list` | `user:cryptosign` | | the caller's shares, newest first, one per argument |
-| `com.deskconn.share.received` | `user:cryptosign` | | shares naming the caller, not revoked, one per argument |
+| `com.deskconn.share.received` | `user:cryptosign`, `user:share` | | shares naming the caller, not revoked, one per argument |
 | `com.deskconn.share.revoke` | `user:cryptosign`, the share's owner | `share_id` | publishes the revoke topic; the revoke stands even if that fails (syncs catch up) |
-| `com.deskconn.share.info` | `share:guest` (its own share), owner, named recipient | `share_id` | recipient's view, below |
+| `com.deskconn.share.info` | `share:guest` (its own share), owner, named recipient (`user:cryptosign` or `user:share`) | `share_id` | recipient's view, below |
 | `com.deskconn.share.verify` | `xconnio:deskconn:router` | `authid, ticket, realm` | `{authid, authrole: "share:guest"}`; on the machine's realm only while the share isn't revoked and its owner may still share |
 | `com.deskconn.share.authorize` | the share's machine | `share_id, recipient`, kwarg `client_key` | `{recipient_keys, download, limited}`; counts one download (for a named share, only if `client_key`, the key the downloader signed with, is one of `recipient`'s: over a direct connection the authid is only claimed) (`download`: its number, never handed out again; `limited`: the share has a download limit), or raises why it can't start |
 | `com.deskconn.share.release` | the share's machine | `share_id`; kwarg `download` | gives back the download, only while `download` is the latest number; a release moves the number on, so a retried release gives back nothing, never a later download |
 | `com.deskconn.share.signin.authorize` | `user:cryptosign`, verified | `challenge` | `{code}`, for the share site to redeem within two minutes |
-| `com.deskconn.share.signin.redeem` | `xconnio:deskconn:app:cli` (anonymous) | `code, verifier, public_key` | `{authid, expires_at}`: the key is now the user's login; raises `share_sign_in_invalid` |
+| `com.deskconn.share.signin.redeem` | `xconnio:deskconn:app:cli` (anonymous) | `code, verifier, public_key` | `{authid, expires_at}`: the key is now the user's share site key; raises `share_sign_in_invalid` |
 | `com.deskconn.share.sync` | a machine | | ids of its shares that are neither revoked nor expired (used-up ones stay: a download may be released) |
 
 `share.create`:
@@ -263,6 +266,11 @@ realms:
       - name: 'share:guest'
         permissions:
           - {uri: 'com.deskconn.share.info', match: exact, allow_call: true}
+      - name: 'user:share'
+        permissions:
+          - {uri: 'com.deskconn.share.received', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.share.info', match: exact, allow_call: true}
+          - {uri: 'com.deskconn.account.principal.delete', match: exact, allow_call: true}
       - name: 'user:cryptosign'
         permissions:
           # ...existing...; not share.verify, authorize, release or sync
@@ -276,7 +284,7 @@ realms:
 realm_source:
   authentication:
     ticket: com.deskconn.share.verify
-    control_roles: ['user:cra', 'user:cryptosign', 'share:guest']
+    control_roles: ['user:cra', 'user:cryptosign', 'user:share', 'share:guest']
     realm_roles:
       - name: 'share:guest'
         permissions:
