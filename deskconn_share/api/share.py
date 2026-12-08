@@ -75,7 +75,9 @@ async def list_shares(details: CallDetails, db: Annotated[AsyncSession, Depends(
 
 
 @component.register(
-    "com.deskconn.share.received", response_model=schemas.ShareInfo, allowed_roles=[helpers.ROLE_CRYPTOSIGN_USER]
+    "com.deskconn.share.received",
+    response_model=schemas.ShareInfo,
+    allowed_roles=[helpers.ROLE_CRYPTOSIGN_USER, helpers.ROLE_SHARE_USER],
 )
 async def received(details: CallDetails, db: Annotated[AsyncSession, Depends(get_database)]):
     db_user = await user_backend.get_verified_user(db, details.authid)
@@ -102,7 +104,7 @@ async def revoke(share_id: str, details: CallDetails, db: Annotated[AsyncSession
 @component.register(
     "com.deskconn.share.info",
     response_model=schemas.ShareInfo,
-    allowed_roles=[helpers.ROLE_CRYPTOSIGN_USER, helpers.ROLE_SHARE_GUEST],
+    allowed_roles=[helpers.ROLE_CRYPTOSIGN_USER, helpers.ROLE_SHARE_USER, helpers.ROLE_SHARE_GUEST],
 )
 async def info(share_id: str, details: CallDetails, db: Annotated[AsyncSession, Depends(get_database)]):
     db_share = await share_backend.get_share(db, share_id)

@@ -19,6 +19,8 @@ log = logging.getLogger(__name__)
 CLOUD_REALM = "com.deskconn"
 
 ROLE_CRYPTOSIGN_USER = "user:cryptosign"
+# The share site's key once signed in (signin.redeem): it may only look up shares.
+ROLE_SHARE_USER = "user:share"
 ROLE_ROUTER = "xconnio:deskconn:router"
 # Holders of a public link, on com.deskconn and on the sender's machine realm (ticket login).
 ROLE_SHARE_GUEST = "share:guest"
