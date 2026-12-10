@@ -99,7 +99,7 @@ class ShareInfo(ShareView):
     """What a recipient sees before downloading."""
 
     sender_name: str = Field(validation_alias=AliasPath("owner", "name"))
-    sender_email: str = Field(validation_alias=AliasPath("owner", "email"))
+    owner_email: str = Field(validation_alias=AliasPath("owner", "email"), exclude=True)
     # The realm to join for share.open, and the key that signs the machine's key exchange.
     realm: str = Field(validation_alias=AliasPath("desktop", "realm"))
     machine_public_key: str = Field(validation_alias=AliasPath("desktop", "public_key"))
@@ -108,6 +108,11 @@ class ShareInfo(ShareView):
     # Needed for the link and status, not shown to recipients.
     recipients: list[str] = Field(exclude=True)
     revoked_at: DateTimeStr | None = Field(exclude=True)
+
+    @computed_field
+    def sender_email(self) -> str | None:
+        """Only for named shares: a public link can be forwarded to anyone."""
+        return self.owner_email if self.recipients else None
 
 
 class ShareGuestLogin(BaseModel):

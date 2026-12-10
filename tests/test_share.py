@@ -410,6 +410,8 @@ async def test_info_visibility(monkeypatch, call, user, router_session):
     assert result.args[0]["realm"] == "realm-1"
     assert result.args[0]["machine_public_key"] == "ab" * 32
     assert result.args[0]["online"] is True
+    assert result.args[0]["sender_name"] == "Owner"
+    assert result.args[0]["sender_email"] is None  # a public link can be forwarded to anyone
     assert router_session.call.call_args.args == ("wamp.session.count",)
     assert router_session.call.return_value.args.call_args.args == ([MACHINE_ROLE],)
 
@@ -429,6 +431,7 @@ async def test_info_visibility(monkeypatch, call, user, router_session):
     result = await call(info, [SHARE_ID], stranger)
     assert result.args[0]["link"] == helpers.share_link(SHARE_ID)
     assert result.args[0]["online"] is None
+    assert result.args[0]["sender_email"] == "owner@example.com"
 
 
 @pytest.mark.asyncio
