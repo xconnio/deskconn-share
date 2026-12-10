@@ -154,7 +154,8 @@ Status (`status` in views; `share.authorize` raises the matching error):
 Recipient's view (`share.info`): `id, status, content_type, name, size, sender_name, sender_email,
 realm, machine_public_key, online, link, not_before, not_after, max_downloads, downloads`.
 `online` is whether the machine's daemon is connected to the router (`null` if unknown; `share.received`
-always gives `null`). `link` is set for named recipients only.
+always gives `null`). `link` and `sender_email` are set for named recipients only: a public link
+can be forwarded to anyone.
 
 Expired and revoked shares are deleted 90 days later, when their owner next creates a share.
 
